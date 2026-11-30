@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
-
-DEFAULT_ENV_NAME="KuaiRand-v0"
+# KuaiEnv-v0 KuaiRand-v0
+DEFAULT_ENV_NAME="KuaiEnv-v0"
 DEFAULT_SEEDS="2023,2024,2025,2026,2027"
 DEFAULT_GPUS="4,5,6,7"
 DEFAULT_MAX_TURN=100
@@ -18,9 +18,9 @@ show_usage() {
 
 位置参数：
   ENV_NAME   环境名：KuaiEnv-v0、KuaiRand-v0、CoatEnv-v0、YahooEnv-v0
-  SEEDS      随机种子列表，支持逗号或空格分隔，默认 0
-  GPUS       物理 GPU 列表，支持逗号或空格分隔，默认 5
-  MAX_TURN   单条轨迹最大交互轮数，默认 30
+  SEEDS      随机种子列表，支持逗号或空格分隔，默认 2023,2024,2025,2026,2027
+  GPUS       物理 GPU 列表，按顺序循环分配、允许重复，默认 4,5,6,7
+  MAX_TURN   单条轨迹最大交互轮数，默认 100
 
 环境变量：
   SEEDS                 覆盖第 2 个位置参数
@@ -30,13 +30,17 @@ show_usage() {
   STEPS_PER_EPOCH       每个 epoch 的环境步数，默认 100000
   PYTHON_BIN            Python 可执行文件，默认 python
   PREPARE_CACHE         多种子运行前是否单独生成共享缓存，默认 1
+  SAVE_MODEL            是否保存最后一个 epoch 的模型，默认 1；设为 0 可关闭
   CPU_THREADS           可选；限制 OMP/MKL/OpenBLAS/NumExpr 线程数
+
+模型文件：
+  saved_models/<ENV_NAME>/ROLeR/ROLeR_ROLeR-<ENV_NAME>-seed<SEED>-e<EPOCH>.pt
 
 示例：
   # 保持旧用法：seed 0 在物理 GPU 5 上运行，max_turn=30
   bash script/run_ROLeR.sh KuaiEnv-v0 0 5 30
 
-  # seeds 0-4 在 GPU 4-7 上分批运行，每张 GPU 同时最多一个进程
+  # seeds 0-4 同时启动，GPU 4 会分配到两个进程
   bash script/run_ROLeR.sh KuaiEnv-v0 "0,1,2,3,4" "4,5,6,7" 30
 
   # 使用环境变量设置多种子、多 GPU 和 max_turn
@@ -66,7 +70,7 @@ validate_nonnegative_integer() {
 
 
 validate_unique_list() {
-  # 禁止重复 seed 或 GPU，避免覆盖日志或在同一 GPU 同时启动两个任务。
+  # 禁止重复 seed，避免同一环境下的日志和检查点互相覆盖。
   local label="$1"
   shift
   local -A seen_values=()
@@ -136,7 +140,7 @@ prepare_shared_cache() {
 
 
 terminate_active_jobs() {
-  # 收到中断信号时终止当前批次子进程，避免训练进程脱离启动脚本继续运行。
+  # 收到中断信号时终止已提交的子进程，避免训练进程脱离启动脚本继续运行。
   local process_id
   for process_id in "${ACTIVE_PIDS[@]:-}"; do
     kill "${process_id}" 2>/dev/null || true
@@ -159,6 +163,7 @@ EPOCHS="${EPOCHS:-${DEFAULT_EPOCHS}}"
 STEPS_PER_EPOCH="${STEPS_PER_EPOCH:-${DEFAULT_STEPS_PER_EPOCH}}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 PREPARE_CACHE="${PREPARE_CACHE:-1}"
+SAVE_MODEL="${SAVE_MODEL:-1}"
 CPU_THREADS="${CPU_THREADS:-}"
 
 parse_list "${SEED_SPEC}"
@@ -182,7 +187,6 @@ for gpu in "${GPU_LIST[@]}"; do
   validate_nonnegative_integer "${gpu}" "GPU 编号"
 done
 validate_unique_list "SEEDS" "${SEED_LIST[@]}"
-validate_unique_list "GPUS" "${GPU_LIST[@]}"
 
 if [[ ! "${MAX_TURN_VALUE}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_TURN 必须是正整数，收到：${MAX_TURN_VALUE}" >&2
@@ -198,6 +202,10 @@ if [[ ! "${STEPS_PER_EPOCH}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ "${PREPARE_CACHE}" != "0" && "${PREPARE_CACHE}" != "1" ]]; then
   echo "PREPARE_CACHE 只能为 0 或 1，收到：${PREPARE_CACHE}" >&2
+  exit 2
+fi
+if [[ "${SAVE_MODEL}" != "0" && "${SAVE_MODEL}" != "1" ]]; then
+  echo "SAVE_MODEL 只能为 0 或 1，收到：${SAVE_MODEL}" >&2
   exit 2
 fi
 if [[ -n "${CPU_THREADS}" && ! "${CPU_THREADS}" =~ ^[1-9][0-9]*$ ]]; then
@@ -245,6 +253,11 @@ COMMON_ARGS=(
   --reward_formula official-minus
   --is_scratch
 )
+if [[ "${SAVE_MODEL}" == "1" ]]; then
+  COMMON_ARGS+=(--is_save)
+else
+  COMMON_ARGS+=(--no_save)
+fi
 
 echo "ROLeR 调度配置："
 echo "  env=${ENV_NAME}"
@@ -252,6 +265,7 @@ echo "  seeds=${SEED_LIST[*]}"
 echo "  physical_gpus=${GPU_LIST[*]}"
 echo "  max_turn=${MAX_TURN_VALUE}"
 echo "  epochs=${EPOCHS}, steps_per_epoch=${STEPS_PER_EPOCH}"
+echo "  save_model=${SAVE_MODEL} (仅最后一个 epoch)"
 if [[ -n "${CPU_THREADS}" ]]; then
   echo "  cpu_threads_per_job=${CPU_THREADS}"
 fi
@@ -272,42 +286,33 @@ mkdir -p "${LAUNCH_LOG_DIR}"
 ACTIVE_PIDS=()
 trap terminate_active_jobs INT TERM
 
-# 按 GPU 数量分批调度，保证同一批次中每张物理 GPU 最多运行一个 seed。
-for ((batch_start = 0; batch_start < ${#SEED_LIST[@]}; batch_start += ${#GPU_LIST[@]})); do
-  ACTIVE_PIDS=()
-  ACTIVE_SEEDS=()
+# 按 GPU 列表循环分配，先提交全部种子，再等待所有训练任务完成。
+for seed_index in "${!SEED_LIST[@]}"; do
+  gpu_index=$((seed_index % ${#GPU_LIST[@]}))
+  seed="${SEED_LIST[${seed_index}]}"
+  gpu="${GPU_LIST[${gpu_index}]}"
+  launcher_log="${LAUNCH_LOG_DIR}/seed${seed}_gpu${gpu}.log"
 
-  for ((slot = 0; slot < ${#GPU_LIST[@]}; slot++)); do
-    seed_index=$((batch_start + slot))
-    if ((seed_index >= ${#SEED_LIST[@]})); then
-      break
-    fi
+  run_experiment "${seed}" "${gpu}" >"${launcher_log}" 2>&1 &
+  ACTIVE_PIDS+=("$!")
+  ACTIVE_SEEDS+=("${seed}")
+  echo "已提交：seed=${seed}, physical_gpu=${gpu}, pid=$!, launcher_log=${launcher_log}"
+done
 
-    seed="${SEED_LIST[${seed_index}]}"
-    gpu="${GPU_LIST[${slot}]}"
-    launcher_log="${LAUNCH_LOG_DIR}/seed${seed}_gpu${gpu}.log"
-
-    run_experiment "${seed}" "${gpu}" >"${launcher_log}" 2>&1 &
-    ACTIVE_PIDS+=("$!")
-    ACTIVE_SEEDS+=("${seed}")
-    echo "已提交：seed=${seed}, physical_gpu=${gpu}, pid=$!, launcher_log=${launcher_log}"
-  done
-
-  batch_failed=0
-  for job_index in "${!ACTIVE_PIDS[@]}"; do
-    process_id="${ACTIVE_PIDS[${job_index}]}"
-    seed="${ACTIVE_SEEDS[${job_index}]}"
-    if wait "${process_id}"; then
-      echo "训练完成：seed=${seed}, pid=${process_id}"
-    else
-      echo "训练失败：seed=${seed}, pid=${process_id}" >&2
-      batch_failed=1
-    fi
-  done
-
-  if ((batch_failed != 0)); then
-    exit 1
+any_failed=0
+for job_index in "${!ACTIVE_PIDS[@]}"; do
+  process_id="${ACTIVE_PIDS[${job_index}]}"
+  seed="${ACTIVE_SEEDS[${job_index}]}"
+  if wait "${process_id}"; then
+    echo "训练完成：seed=${seed}, pid=${process_id}"
+  else
+    echo "训练失败：seed=${seed}, pid=${process_id}" >&2
+    any_failed=1
   fi
 done
+
+if ((any_failed != 0)); then
+  exit 1
+fi
 
 echo "全部 ROLeR 训练任务完成。"

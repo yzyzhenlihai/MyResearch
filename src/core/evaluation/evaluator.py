@@ -223,8 +223,26 @@ class Evaluator_User_Experience():
         results.update(results_all)
 
 
-def save_model_fn(epoch, policy, model_save_path, optim, state_tracker, is_save=False):
-    if not is_save:
+def save_model_fn(epoch, policy, model_save_path, optim, state_tracker,
+                  is_save=False, save_epoch=None):
+    """保存策略、优化器和状态追踪器，可限定只在指定轮次保存。
+
+    Args:
+        epoch (int): 当前训练轮次。
+        policy: 待保存的策略模型。
+        model_save_path (str): 基础模型文件路径，扩展名为 ``.pt``。
+        optim (tuple): 策略和状态追踪器的两个优化器。
+        state_tracker: 待保存的状态追踪器。
+        is_save (bool): 是否启用保存。
+        save_epoch (int | None): 指定保存轮次；``None`` 表示每轮保存。
+
+    Returns:
+        None: 检查点写入文件，不返回结果。
+
+    Raises:
+        OSError: 检查点路径无法写入时由 ``torch.save`` 抛出。
+    """
+    if not is_save or (save_epoch is not None and epoch != save_epoch):
         return
     model_save_path = model_save_path[:-3] + "-e{}".format(epoch) + model_save_path[-3:]
     # torch.save(model.state_dict(), model_save_path)

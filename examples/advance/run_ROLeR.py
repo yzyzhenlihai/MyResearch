@@ -402,6 +402,7 @@ def main(args: argparse.Namespace) -> None:
     """
 
     _resolve_roler_config(args)
+    args.save_epoch = args.epoch
     model_save_path, logger_path = prepare_dir_log(args)
     args.device = torch.device(
         f"cuda:{args.cuda}" if torch.cuda.is_available() and not args.cpu else "cpu"
@@ -434,6 +435,11 @@ def main(args: argparse.Namespace) -> None:
     policy, train_collector, test_collector_set, optim = setup_policy_model(
         args, state_tracker, train_envs, test_envs_dict
     )
+    if args.is_save:
+        checkpoint_path = Path(model_save_path) / (
+            f"{args.model_name}_{args.message}-e{args.save_epoch}.pt"
+        )
+        logzero.logger.info("ROLeR 最终模型检查点路径：%s", checkpoint_path)
     learn_policy(
         args,
         env,
@@ -463,6 +469,9 @@ def build_args() -> argparse.Namespace:
     args_all.__dict__.update(args_env.__dict__)
     args_all.__dict__.update(args_dorl.__dict__)
     args_all.__dict__.update(args_roler.__dict__)
+    # ROLeR 默认保存最终检查点；显式传入通用参数时保留命令行选择。
+    if "--is_save" not in sys.argv and "--no_save" not in sys.argv:
+        args_all.is_save = True
     return args_all
 
 

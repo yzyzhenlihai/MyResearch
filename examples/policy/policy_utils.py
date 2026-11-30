@@ -374,7 +374,8 @@ def learn_policy(args, env, dataset, policy, train_collector, test_collector_set
                                             model_save_path=model_save_path,
                                             state_tracker=state_tracker,
                                             optim=optim,
-                                            is_save=args.is_save)
+                                            is_save=args.is_save,
+                                            save_epoch=getattr(args, "save_epoch", None))
         )
 
     elif trainer == "onpolicy":
@@ -395,7 +396,8 @@ def learn_policy(args, env, dataset, policy, train_collector, test_collector_set
                                             model_save_path=model_save_path,
                                             state_tracker=state_tracker,
                                             optim=optim,
-                                            is_save=args.is_save)
+                                            is_save=args.is_save,
+                                            save_epoch=getattr(args, "save_epoch", None))
         )
 
     elif trainer == "offpolicy":
@@ -416,7 +418,8 @@ def learn_policy(args, env, dataset, policy, train_collector, test_collector_set
                                             model_save_path=model_save_path,
                                             state_tracker=state_tracker,
                                             optim=optim,
-                                            is_save=args.is_save)
+                                            is_save=args.is_save,
+                                            save_epoch=getattr(args, "save_epoch", None))
         )
 
     else:
