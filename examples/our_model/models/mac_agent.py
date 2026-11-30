@@ -43,7 +43,7 @@ REPEAT_POLICY_TRUNCATE = "truncate"
 """兼容旧 CLI 的训练策略名；当前语义为重复/退出违规只惩罚不截断。"""
 
 REPEAT_POLICY_MASK = "mask"
-"""跨 chunk 去重策略：采样时屏蔽已执行历史 item，chunk 内允许重复。"""
+"""候选采样时屏蔽已执行历史 item，并保证 chunk 内 item 唯一。"""
 
 LEAVE_POLICY_PENALTY = "penalty"
 """退出规则处理（历史默认）：违规只加 reward penalty，不截断 chunk。"""
@@ -55,7 +55,10 @@ DEFAULT_INVALID_ACTION_PENALTY = -1.0
 """重复 item 或类别退出规则违规时的固定 reward 惩罚。"""
 
 _MASK_LOGIT_VALUE = -1.0e9
-"""被 `recommended_mask` 屏蔽的候选 item 用于 softmax 的极小 logit。"""
+"""旧实验历史 mask 的填充值，保持原始 categorical 采样语义。"""
+
+_UNIQUE_MASK_LOGIT_VALUE = float("-inf")
+"""块内去重时的严格屏蔽值，确保被屏蔽 item 概率为零。"""
 
 ACTOR_TYPE_CATEGORICAL = "categorical"
 """原离散交叉熵 categorical actor 类型。"""
@@ -212,6 +215,7 @@ class MACAgent(nn.Module):
         critic_transformer_layers: int = DEFAULT_CRITIC_TRANSFORMER_LAYERS,
         critic_transformer_heads: int = DEFAULT_CRITIC_TRANSFORMER_HEADS,
         critic_transformer_dropout: float = DEFAULT_CRITIC_TRANSFORMER_DROPOUT,
+        unique_chunk_items: bool = False,
     ) -> None:
         """初始化 DORL-MAC agent。
 
@@ -244,6 +248,7 @@ class MACAgent(nn.Module):
             critic_transformer_layers (int): Transformer Critic 编码层数。
             critic_transformer_heads (int): Transformer Critic 注意力头数。
             critic_transformer_dropout (float): Transformer Critic dropout。
+            unique_chunk_items (bool): 候选 chunk 内是否逐位置屏蔽已采 item。
 
         Raises:
             ValueError: 当关键超参数非法时抛出。
@@ -293,6 +298,7 @@ class MACAgent(nn.Module):
         self.flow_distill_weight = float(flow_distill_weight)
         self.flow_sampling_mode = flow_sampling_mode
         self.critic_backbone = critic_backbone
+        self.unique_chunk_items = bool(unique_chunk_items)
         self.actor_onestep: Optional[CategoricalFlowOneStepActor] = None
 
         if actor_type == ACTOR_TYPE_CATEGORICAL_FLOW:
@@ -590,9 +596,8 @@ class MACAgent(nn.Module):
             states (torch.Tensor): 状态张量，形状为 `(B, state_dim)`。
             num_samples (int): 每个状态采样的候选数量。
             recommended_mask (Optional[torch.Tensor]): 已推荐 item mask，形状
-                `(B, num_items)`，True 表示不允许再采样。传入 mask 时，
-                只屏蔽 chunk 起点之前已经执行过的历史 item；chunk 内各位置
-                仍按条件独立 categorical 分布采样，允许同一候选 chunk 内重复。
+                `(B, num_items)`，True 表示不允许再采样。开启
+                `unique_chunk_items` 时，各候选逐位置加入已采 item。
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: `(item_ids, chunk_embeddings)`。
@@ -600,7 +605,8 @@ class MACAgent(nn.Module):
                 - `chunk_embeddings`：形状 `(N, B, K*action_dim)` 的 chunk 向量。
 
         Raises:
-            ValueError: 当 `num_samples` 或 mask 形状非法时抛出。
+            ValueError: 当 `num_samples`、mask 形状非法，或可选 item
+                少于 chunk 长度时抛出。
         """
 
         if num_samples <= 0:
@@ -621,28 +627,26 @@ class MACAgent(nn.Module):
                 ))
             sampled_ids = torch.cat(sampled_batches, dim=0)
             return sampled_ids, self._item_ids_to_chunk_vectors(sampled_ids)
-        logits = self.actor(states)  # (B, K, N)
-        batch_size = int(logits.shape[0])
-        if recommended_mask is None:
-            probs = torch.softmax(logits, dim=-1)
-            flat_probs = probs.reshape(batch_size * self.chunk_size, self.num_items)
+        logits = self.actor(states)  # (B, K, I)
+        if not self.unique_chunk_items and recommended_mask is None:
+            # 保持旧实验无历史 mask 时的独立 categorical 采样顺序。
+            batch_size = int(logits.shape[0])
+            probabilities = torch.softmax(logits, dim=-1)
+            flat_probabilities = probabilities.reshape(
+                batch_size * self.chunk_size, self.num_items,
+            )
             sampled_flat = torch.multinomial(
-                flat_probs,
-                num_samples=num_samples,
-                replacement=True,
-            )  # (B*K, N_samples)
+                flat_probabilities, num_samples=num_samples, replacement=True,
+            )
             sampled_ids = sampled_flat.view(
-                batch_size,
-                self.chunk_size,
-                num_samples,
-            )
-            sampled_ids = sampled_ids.permute(2, 0, 1).contiguous()
-        else:
-            sampled_ids = self._sample_history_masked_candidate_chunks(
-                logits=logits,
-                num_samples=num_samples,
-                recommended_mask=recommended_mask,
-            )
+                batch_size, self.chunk_size, num_samples,
+            ).permute(2, 0, 1).contiguous()
+            return sampled_ids, self._item_ids_to_chunk_vectors(sampled_ids)
+        sampled_ids = self._sample_categorical_candidate_logits(
+            logits=logits,
+            num_samples=num_samples,
+            recommended_mask=recommended_mask,
+        )
         chunk_vectors = self._item_ids_to_chunk_vectors(sampled_ids)
         return sampled_ids, chunk_vectors
 
@@ -652,11 +656,12 @@ class MACAgent(nn.Module):
         candidate_logits: torch.Tensor,
         recommended_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """从各自独立的 Flow 终点 logits 采样 item，并应用历史屏蔽。
+        """从 Flow 终点 logits 按实验配置采样 item。
 
         Args:
             candidate_logits (torch.Tensor): `(N,B,K,I)` Flow 终点 logits。
-            recommended_mask (Optional[torch.Tensor]): `(B,I)` 历史 item mask。
+            recommended_mask (Optional[torch.Tensor]): `(B,I)` 历史 item mask；
+                为空时只约束 chunk 内不重复。
 
         Returns:
             torch.Tensor: `(N,B,K)` 候选 item ID。
@@ -666,115 +671,167 @@ class MACAgent(nn.Module):
         """
         if candidate_logits.ndim != 4:
             raise ValueError("Flow candidate logits must have shape (N,B,K,I)")
-        num_samples, batch_size, chunk_size, num_items = candidate_logits.shape
+        _, _, chunk_size, num_items = candidate_logits.shape
         if (chunk_size, num_items) != (self.chunk_size, self.num_items):
             raise ValueError("Flow candidate logits do not match actor catalog")
+        if self.unique_chunk_items:
+            return self._sample_unique_candidate_logits(
+                candidate_logits, recommended_mask,
+            )
+        return self._sample_history_only_candidate_logits(
+            candidate_logits, recommended_mask,
+        )
+
+    @torch.no_grad()
+    def _sample_history_only_candidate_logits(
+        self,
+        candidate_logits: torch.Tensor,
+        recommended_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """按旧规则只屏蔽历史 item，chunk 各位置允许重复。
+
+        Args:
+            candidate_logits (torch.Tensor): 形状为 `(N,B,K,I)` 的 logits。
+            recommended_mask (Optional[torch.Tensor]): 形状为 `(B,I)` 的历史 mask。
+
+        Returns:
+            torch.Tensor: 形状为 `(N,B,K)` 的候选 item ID。
+
+        Raises:
+            ValueError: 当历史 mask 与 logits 形状不匹配时抛出。
+        """
+        num_samples, batch_size, chunk_size, num_items = candidate_logits.shape
         if recommended_mask is None:
             history_mask = torch.zeros(
-                batch_size, self.num_items, dtype=torch.bool, device=self.device,
+                batch_size, num_items, dtype=torch.bool, device=self.device,
             )
         else:
             history_mask = recommended_mask.to(device=self.device, dtype=torch.bool)
-            if tuple(history_mask.shape) != (batch_size, self.num_items):
-                raise ValueError("recommended_mask shape mismatch for Flow actor")
+            if tuple(history_mask.shape) != (batch_size, num_items):
+                raise ValueError("recommended_mask shape mismatch for candidate actor")
             all_masked = history_mask.all(dim=1)
-            if all_masked.any():
+            if bool(all_masked.any()):
                 history_mask = history_mask.clone()
                 history_mask[all_masked] = False
         masked_logits = candidate_logits.masked_fill(
             history_mask[None, :, None, :], _MASK_LOGIT_VALUE,
         )
         probabilities = torch.softmax(masked_logits, dim=-1).reshape(
-            num_samples * batch_size * self.chunk_size, self.num_items,
+            num_samples * batch_size * chunk_size, num_items,
         )
         return torch.multinomial(probabilities, 1).reshape(
-            num_samples, batch_size, self.chunk_size,
+            num_samples, batch_size, chunk_size,
         )
 
     @torch.no_grad()
-    def _sample_history_masked_candidate_chunks(
+    def _sample_unique_candidate_logits(
+        self,
+        candidate_logits: torch.Tensor,
+        recommended_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """为每条候选独立维护 mask，逐位置采样无重复的 item。
+
+        Args:
+            candidate_logits (torch.Tensor): 候选 logits，形状为 `(N,B,K,I)`。
+            recommended_mask (Optional[torch.Tensor]): chunk 起点之前已执行的
+                item mask，形状为 `(B,I)`；为空时使用全 False mask。
+
+        Returns:
+            torch.Tensor: 形状为 `(N,B,K)` 的唯一 item ID 候选。
+
+        Raises:
+            ValueError: 当 logits、历史 mask 形状不匹配，或某行可选 item
+                少于 `chunk_size` 时抛出。
+        """
+
+        if candidate_logits.ndim != 4:
+            raise ValueError("candidate_logits must have shape (N,B,K,I)")
+        num_samples, batch_size, chunk_size, num_items = candidate_logits.shape
+        if num_samples <= 0 or batch_size <= 0:
+            raise ValueError("candidate_logits requires nonempty samples and batch")
+        if (chunk_size, num_items) != (self.chunk_size, self.num_items):
+            raise ValueError("candidate_logits do not match actor catalog")
+        if recommended_mask is None:
+            if num_items < chunk_size:
+                raise ValueError(
+                    "Fewer available items than chunk_size for unique sampling"
+                )
+            history_mask = torch.zeros(
+                batch_size, num_items, dtype=torch.bool, device=self.device,
+            )
+        else:
+            history_mask = recommended_mask.to(device=self.device, dtype=torch.bool)
+            if tuple(history_mask.shape) != (batch_size, num_items):
+                raise ValueError("recommended_mask shape mismatch for candidate actor")
+            if torch.any((~history_mask).sum(dim=-1) < chunk_size):
+                raise ValueError(
+                    "Fewer available items than chunk_size for unique sampling"
+                )
+
+        # 候选共享历史初值，但各自更新自己的 mask，互不排斥对方已采的 item。
+        candidate_masks = history_mask.unsqueeze(0).expand(
+            num_samples, -1, -1,
+        ).clone()
+        sampled_positions = []
+        for position in range(chunk_size):
+            position_logits = candidate_logits[:, :, position, :].masked_fill(
+                candidate_masks, _UNIQUE_MASK_LOGIT_VALUE,
+            )
+            probabilities = torch.softmax(position_logits, dim=-1).reshape(
+                num_samples * batch_size, num_items,
+            )
+            sampled_items = torch.multinomial(probabilities, 1).reshape(
+                num_samples, batch_size,
+            )
+            sampled_positions.append(sampled_items)
+            candidate_masks.scatter_(2, sampled_items.unsqueeze(-1), True)
+        return torch.stack(sampled_positions, dim=-1)
+
+    @torch.no_grad()
+    def _sample_categorical_candidate_logits(
         self,
         logits: torch.Tensor,
         num_samples: int,
-        recommended_mask: torch.Tensor,
+        recommended_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """采样仅屏蔽历史 item 的候选 chunks。
-
-        `recommended_mask` 只表示 chunk 起点之前已经执行过的 item。函数会把
-        这些历史 item 在 chunk 内所有位置统一屏蔽，但不会在采样当前 chunk
-        的后续位置时追加本 chunk 前缀 item，因此同一个候选 chunk 内允许重复。
+        """从 categorical actor logits 按实验配置采样候选 chunks。
 
         Args:
             logits (torch.Tensor): actor 输出，形状为
                 `(batch_size, chunk_size, num_items)`。
             num_samples (int): 每个 batch 样本需要生成的候选 chunk 数，
                 必须大于 0。
-            recommended_mask (torch.Tensor): 历史已执行 item mask，形状为
-                `(batch_size, num_items)`。
+            recommended_mask (Optional[torch.Tensor]): 历史已执行 item mask，
+                形状为 `(batch_size, num_items)`；旧模式允许 chunk 内重复。
 
         Returns:
-            torch.Tensor: 历史去重后的候选 item id，形状为
+            torch.Tensor: 按当前模式生成的候选 item id，形状为
             `(num_samples, batch_size, chunk_size)`。
 
         Raises:
-            ValueError: 当输入形状或候选数非法时抛出。
+            ValueError: 当输入形状、候选数非法或可选 item 不足时抛出。
 
         Example:
             当历史 mask 屏蔽 item 1，且 actor 在所有位置都偏好 item 0 时，
-            返回候选可以是 `[0, 0, 0]`，但不会包含历史 item 1。
+            开启去重后后续位置必须选择其他可用 item。
         """
 
         if num_samples <= 0:
             raise ValueError("num_samples must be positive.")
-        expected_logits_shape = (
-            int(recommended_mask.shape[0]),
-            self.chunk_size,
-            self.num_items,
+        if logits.ndim != 3 or tuple(logits.shape[1:]) != (
+            self.chunk_size, self.num_items,
+        ):
+            raise ValueError("logits must have shape (B, chunk_size, num_items)")
+        candidate_logits = logits.unsqueeze(0).expand(
+            num_samples, -1, -1, -1,
         )
-        if tuple(logits.shape) != expected_logits_shape:
-            raise ValueError(
-                "logits shape mismatch: expected "
-                f"{expected_logits_shape}, got {tuple(logits.shape)}."
+        if self.unique_chunk_items:
+            return self._sample_unique_candidate_logits(
+                candidate_logits, recommended_mask,
             )
-        history_mask = recommended_mask.to(
-            device=self.device,
-            dtype=torch.bool,
+        return self._sample_history_only_candidate_logits(
+            candidate_logits, recommended_mask,
         )
-        expected_mask_shape = (int(logits.shape[0]), self.num_items)
-        if tuple(history_mask.shape) != expected_mask_shape:
-            raise ValueError(
-                "recommended_mask shape mismatch: expected "
-                f"{expected_mask_shape}, got {tuple(history_mask.shape)}."
-            )
-
-        batch_size = int(logits.shape[0])
-        all_masked_rows = history_mask.all(dim=1)
-        if bool(all_masked_rows.any().item()):
-            history_mask = history_mask.clone()
-            # 极端情况下若历史已屏蔽全部 item，退回不屏蔽以避免 softmax 无合法项。
-            history_mask[all_masked_rows] = False
-        candidate_masks = history_mask.unsqueeze(0).unsqueeze(2).expand(
-            num_samples,
-            -1,
-            self.chunk_size,
-            -1,
-        )
-        masked_logits = logits.unsqueeze(0).expand(
-            num_samples,
-            -1,
-            -1,
-            -1,
-        ).masked_fill(candidate_masks, _MASK_LOGIT_VALUE)
-        step_probs = torch.softmax(masked_logits, dim=-1).reshape(
-            num_samples * batch_size * self.chunk_size,
-            self.num_items,
-        )
-        sampled_flat = torch.multinomial(
-            step_probs,
-            num_samples=1,
-            replacement=True,
-        ).view(num_samples, batch_size, self.chunk_size)
-        return sampled_flat.contiguous()
 
     @torch.no_grad()
     def select_chunks(
@@ -1011,8 +1068,8 @@ class MACAgent(nn.Module):
 
         Q/V 训练从任意离线状态切入，离线轨迹在 `start_index` 之前的 item
         仅用于构造状态和退出历史，不属于本次新生成的 imagined trajectory。
-        因此跨 chunk 去重只从当前 rollout 的第一步开始累计；同一 chunk
-        内的重复 item 不在采样阶段强制禁止。
+        因此历史屏蔽只从当前 rollout 的第一步开始累计；候选采样仍会
+        单独屏蔽当前 chunk 中已采出的 item。
 
         Args:
             history_state (RolloutHistoryState): 将被原地清空推荐 item mask 的
@@ -1038,10 +1095,10 @@ class MACAgent(nn.Module):
     ) -> tuple[RolloutResult, RolloutHistoryState]:
         """执行单个 chunk，直接消费离散 item id，不再走连续→离散映射。
 
-        `repeat_policy` 语义在离散版下的作用略有差异：`mask` 时候选采样阶段
-        只屏蔽 chunk 起点之前已经执行过的历史 item，允许同一 chunk 内重复；
-        `truncate` 时不预先屏蔽。该函数仍检测相对于 chunk 起点历史的
-        exact repeat，以兼容外部直接传入的任意 chunk 和离线行为数据。
+        候选采样阶段始终屏蔽 chunk 内已采出的 item；`mask` 还会屏蔽
+        chunk 起点之前的执行历史，`truncate` 不屏蔽跨 chunk 历史。
+        本函数直接消费外部传入的离散 chunk，仍检测相对于 chunk 起点
+        历史的 exact repeat，以兼容任意外部 chunk 和离线行为数据。
 
         `leave_policy` 控制触发退出规则时的行为：
         - `penalty`：违规只在当前 step reward 上加 `invalid_action_penalty`，
@@ -1144,8 +1201,8 @@ class MACAgent(nn.Module):
                 selected_item_ids[:, step_index],
             )
 
-            # exact item repeat 只和 chunk 起点之前的历史比较；当前 chunk 内部
-            # 允许生成重复 item，不作为 exact_repeat 事件或 invalid penalty。
+            # 本函数兼容外部直接传入的任意 chunk；exact repeat 诊断仍只与
+            # chunk 起点历史比较，不计外部 chunk 内部的重复 item。
             repeated = chunk_start_recommended_mask[row_indices, safe_item_ids] & executable
             exact_repeat_events |= repeated
             # 对整 batch 一次调 leave_model；避免每 step masked select 造成 shape 抖动。
@@ -1271,8 +1328,8 @@ class MACAgent(nn.Module):
             batch (Dict[str, torch.Tensor]): ActionChunkDataset 输出 batch。
             num_samples (int): 每个 chunk 边界 rejection sampling 候选数。
             rollout_depth (int): imagined rollout 的 chunk 数 `H`，必须为正。
-            repeat_policy (str): 重复推荐处理策略；`mask` 只屏蔽本次 imagined
-                rollout 中前序 chunk 已执行 item，当前候选 chunk 内允许重复。
+            repeat_policy (str): 重复推荐处理策略；候选 chunk 内始终去重，
+                `mask` 还屏蔽本次 imagined rollout 中前序 chunk 已执行 item。
             leave_policy (str): 退出规则处理策略，支持 `penalty` 和 `terminate`。
 
         Returns:
@@ -1408,7 +1465,7 @@ class MACAgent(nn.Module):
             "format": "mac_origin_precomputed_state_v2",
             "actor_type": self.actor_type,
             "critic_backbone": self.critic_backbone,
-            "config": dict(config),
+            "config": {**config, "unique_chunk_items": self.unique_chunk_items},
             "observation_spec": getattr(self, "observation_spec", None),
             "actor": self.actor.state_dict(),
             "actor_onestep": (
@@ -1462,6 +1519,11 @@ class MACAgent(nn.Module):
             raise ValueError(
                 "Checkpoint critic_backbone differs from the constructed MACAgent: "
                 f"{checkpoint_critic_backbone} != {self.critic_backbone}"
+            )
+        if load_qv:
+            # 旧 checkpoint 没有该字段，按原始可重复采样语义恢复。
+            self.unique_chunk_items = bool(
+                checkpoint.get("config", {}).get("unique_chunk_items", False)
             )
         if self.dynamics is not None and checkpoint.get("dynamics") is None:
             raise ValueError("MAC_origin checkpoint is missing chunk dynamics weights.")

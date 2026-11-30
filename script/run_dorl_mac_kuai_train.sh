@@ -114,6 +114,11 @@ DEFAULT_RUN_NAME="${DEFAULT_RUN_BASE}-${ACTOR_TAG}-qv"
 
 DATASET_PATH="${DATASET_PATH:-${DEFAULT_DATASET_PATH}}"
 DYNAMICS_DATA_SOURCE="${DYNAMICS_DATA_SOURCE:-policy}"
+UNIQUE_CHUNK_ITEMS="${UNIQUE_CHUNK_ITEMS:-0}"
+case "${UNIQUE_CHUNK_ITEMS}" in
+  0|1) ;;
+  *) printf '[run_dorl_mac_kuai_train] ERROR: UNIQUE_CHUNK_ITEMS must be 0 or 1.\n' >&2; exit 2 ;;
+esac
 case "${DYNAMICS_DATA_SOURCE}" in
   policy|train) ;;
   *)
@@ -314,6 +319,9 @@ COMMON_ARGS+=(--item_embedding_path "${ITEM_EMBEDDING_PATH}")
 COMMON_ARGS+=(--dynamics_item_embedding_path "${DYNAMICS_ITEM_EMBEDDING_PATH}")
 COMMON_ARGS+=(--predicted_mat_path "${PREDICTED_MAT_PATH}")
 COMMON_ARGS+=(--maxvar_mat_path "${MAXVAR_MAT_PATH}")
+if [[ "${UNIQUE_CHUNK_ITEMS}" == "1" ]]; then
+  COMMON_ARGS+=(--unique_chunk_items)
+fi
 if [[ "${USE_ENTROPY_REWARD}" == "1" || "${USE_ENTROPY_REWARD}" == "true" || "${USE_ENTROPY_REWARD}" == "True" ]]; then
   COMMON_ARGS+=(--use_entropy_reward)
 else

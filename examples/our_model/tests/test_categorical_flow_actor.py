@@ -32,6 +32,7 @@ TEST_SEED = 23
 def build_flow_agent(
     distill_weight: float = 1.0,
     sampling_mode: str = FLOW_SAMPLING_ONESTEP,
+    unique_chunk_items: bool = True,
 ) -> MACAgent:
     """构造小目录上的 categorical Flow MACAgent。
 
@@ -53,6 +54,7 @@ def build_flow_agent(
         flow_temperature=0.1,
         flow_distill_weight=distill_weight,
         flow_sampling_mode=sampling_mode,
+        unique_chunk_items=unique_chunk_items,
     )
 
 
@@ -63,6 +65,20 @@ class CategoricalFlowActorTest(unittest.TestCase):
         """固定随机种子，避免候选采样测试发生非确定漂移。"""
         torch.manual_seed(TEST_SEED)
         torch.set_num_threads(1)
+
+    def test_legacy_flow_allows_chunk_duplicates(self) -> None:
+        """验证 Flow 原始模式对同一候选的不同位置独立采样。"""
+
+        agent = build_flow_agent(unique_chunk_items=False)
+        logits = torch.full((2, 1, 2, 5), -100.0)
+        logits[:, :, :, 0] = 100.0
+        with mock.patch.object(
+            agent.actor_onestep, "sample_logits", return_value=logits,
+        ):
+            sampled_ids, _ = agent.sample_candidate_chunks(
+                torch.zeros(1, 3), num_samples=2,
+            )
+        self.assertEqual(sampled_ids[:, 0].tolist(), [[0, 0], [0, 0]])
 
     def test_flow_loss_has_finite_gradients(self) -> None:
         """Flow Matching loss 应为有限标量并更新完整速度场参数。"""
@@ -118,6 +134,32 @@ class CategoricalFlowActorTest(unittest.TestCase):
         self.assertEqual(tuple(candidate_ids.shape), (8, 1, 2))
         self.assertEqual(tuple(candidate_chunks.shape), (8, 1, 10))
         self.assertFalse((candidate_ids == 0).any())
+        self.assertTrue((candidate_ids[:, :, 0] != candidate_ids[:, :, 1]).all())
+
+    def test_flow_candidates_update_masks_independently(self) -> None:
+        """验证 Flow 各候选只屏蔽自身前缀及共同历史。"""
+
+        agent = build_flow_agent()
+        candidate_logits = torch.full((2, 1, 2, 5), -100.0)
+        candidate_logits[0, 0, 0, 0] = 100.0
+        candidate_logits[0, 0, 1, 0] = 100.0
+        candidate_logits[0, 0, 1, 1] = 50.0
+        candidate_logits[1, 0, 0, 1] = 100.0
+        candidate_logits[1, 0, 1, 0] = 100.0
+        history_mask = torch.tensor([[False, False, False, False, True]])
+
+        with mock.patch.object(
+            agent.actor_onestep, "sample_logits",
+            return_value=candidate_logits,
+        ):
+            candidate_ids, _ = agent.sample_candidate_chunks(
+                torch.zeros(1, 3), num_samples=2,
+                recommended_mask=history_mask,
+            )
+
+        self.assertEqual(candidate_ids[:, 0].tolist(), [[0, 1], [1, 0]])
+        self.assertEqual(history_mask.tolist(),
+                         [[False, False, False, False, True]])
 
     def test_checkpoint_records_and_validates_actor_type(self) -> None:
         """Flow checkpoint 应显式记录 actor 类型并拒绝 categorical agent 误加载。"""

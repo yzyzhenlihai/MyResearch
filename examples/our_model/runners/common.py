@@ -338,6 +338,10 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--window_size", type=int, default=3)
     parser.add_argument("--chunk_size", type=int, default=3)
     parser.add_argument(
+        "--unique_chunk_items", action="store_true", default=False,
+        help="候选 chunk 内逐位置屏蔽已采 item；默认保持原实验的独立采样。",
+    )
+    parser.add_argument(
         "--execution-horizon",
         "--execution_horizon",
         dest="execution_horizon",
@@ -635,6 +639,7 @@ def apply_checkpoint_model_config(
     # 旧 v2 checkpoint 没有 actor_type 字段，明确按原 categorical CE 恢复。
     args.actor_type = config.get("actor_type", "categorical")
     if restore_critic_config:
+        args.unique_chunk_items = bool(config.get("unique_chunk_items", False))
         args.critic_backbone = config.get("critic_backbone", CRITIC_BACKBONE_MLP)
         for key, default_value in (
             ("critic_transformer_hidden_dim", DEFAULT_CRITIC_TRANSFORMER_HIDDEN_DIM),
@@ -935,6 +940,7 @@ def build_agent(
         invalid_action_penalty=getattr(args, "invalid_action_penalty", -1.0),
         dynamics_loss_weight=getattr(args, "dynamics_loss_weight", 1.0),
         actor_type=args.actor_type,
+        unique_chunk_items=args.unique_chunk_items,
         flow_steps=args.flow_steps,
         flow_sample_batch_size=args.flow_sample_batch_size,
         flow_temperature=args.flow_temperature,

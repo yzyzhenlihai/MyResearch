@@ -14,9 +14,10 @@ ENV_NAME="${ENV_NAME:-KuaiEnv-v0}"
 # ordinary：固定当前 Actor/Dynamics，使用 MAC 离线任意起点、MLP Q/V 与 chunk TD(lambda)。
 # acsac_transformer：同 ordinary 流程，但用因果前缀 Q 联合选择候选与 H，且无独立 V。
 # multi_prefix_transformer：R/T/D/C 四头前缀 Transformer Q，联合选择候选与 H，无独立 V。
-QV_TYPES="${QV_TYPES:-multi_prefix_transformer}"
+# qv 阶段默认训练三个分支；其他阶段沿用原来的单分支默认值。
+QV_TYPES="${QV_TYPES:-ordinary}"
 SEEDS="${SEEDS:-2023 2024 2025 2026 2027}"
-GPU_IDS="${GPU_IDS:-0 3 4 5 6}"
+GPU_IDS="${GPU_IDS:-0 1 3 4 5}"
 CHUNK_SIZE="${CHUNK_SIZE:-5}"
 #pretrain：只预训练共享 BC Actor，并保存各 seed 的 BC checkpoint。
 #qv：使用已有 BC checkpoint 训练指定的 Q/V 分支。
@@ -27,7 +28,7 @@ CHUNK_SIZE="${CHUNK_SIZE:-5}"
   #- 加 --no-eval-after-train 可关闭训练后的独立评估。
 #eval：不训练，单独加载已有 checkpoint，评估 --qv-type 指定的分支。三个分支都支持。
 #all：依次执行 pretrain 和 qv，并保留 qv 阶段默认的训练后评估行为。
-STAGE="${STAGE:-all}"
+STAGE="${STAGE:-qv}"
 PARALLEL_SEEDS="${PARALLEL_SEEDS:-1}"
 SKIP_EXISTING="${SKIP_EXISTING:-1}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -44,6 +45,9 @@ PRETRAIN_STEPS="${PRETRAIN_STEPS:-100000}"
 DYNAMICS_PRETRAIN_STEPS="${DYNAMICS_PRETRAIN_STEPS:-10000}"
 # policy：Dynamics 与 Actor 共用 small/test；train：仅 Dynamics 使用 big/train。
 DYNAMICS_DATA_SOURCE="${DYNAMICS_DATA_SOURCE:-train}"
+# shared：同一 small/test 数据；split：Dynamics 使用 big/train；
+# split_unique：在 split 的基础上限制候选 chunk 内 item 重复。
+EXPERIMENT_VARIANT="${EXPERIMENT_VARIANT:-split_unique}"
 SWANLAB_MODE="${SWANLAB_MODE:-cloud}"
 EVAL_SWANLAB_PROJECT="${EVAL_SWANLAB_PROJECT:-RAVE-H-Eval}"
 EVAL_SPLIT="${EVAL_SPLIT:-test}"
@@ -73,7 +77,7 @@ usage() {
 
 参数：
   --env NAME              KuaiEnv-v0 或 KuaiRand-v0
-  --qv-type TYPES         ordinary、acsac_transformer、multi_prefix_transformer、all；可传逗号分隔列表
+  --qv-type TYPES         ordinary、acsac_transformer、multi_prefix_transformer、all；qv 默认 all，其他阶段默认 multi_prefix_transformer
   --seeds "S1 ... S5"     必须恰好提供五个随机种子
   --gpus "G0 ..."         外部 GPU 编号；五个种子按顺序循环分配
   --chunk-size K          actor chunk 长度
@@ -86,9 +90,10 @@ usage() {
   --eta-d X              四头模型的 MCD 改善权重；默认 0.05
   --eta-c X              四头模型的规划成本权重；默认 0.05
   --gamma X              MAC/ACSAC 每环境步折扣率；默认 0.9
-  --stage STAGE           all、pretrain、qv 或 eval
-  --output-root PATH      policy 默认 QV_suite；train 默认 QV_suite_dynamic_train
-  --shared-pretrain-root PATH 复用其他实验根目录下的 shared_pretrain
+  --stage STAGE           all、pretrain、qv 或 eval；默认 qv
+  --variant NAME          shared、split、split_unique；qv 默认 split_unique
+  --output-root PATH      覆盖所选方案的输出目录
+  --shared-pretrain-root PATH  复用其他实验根目录下的 shared_pretrain
   --rave-steps N          三种 Q/V 的统一更新步数，默认 100000
   --rave-epochs N         三种 Q/V 的统一 epoch 数，默认 100
   --rave-eval-every N     每 N 个 epoch 记录一次 RAVE-H-Eval，默认 1
@@ -149,6 +154,7 @@ while (( $# > 0 )); do
     --pretrain-steps) PRETRAIN_STEPS="$2"; shift 2 ;;
     --dynamics-steps) DYNAMICS_PRETRAIN_STEPS="$2"; shift 2 ;;
     --dynamics-data-source) DYNAMICS_DATA_SOURCE="$2"; shift 2 ;;
+    --variant) EXPERIMENT_VARIANT="$2"; shift 2 ;;
     --mac-epochs) RAVE_EPOCHS="$2"; shift 2 ;;
     --mac-steps)
       printf -- '--mac-steps 已停用；请用 --rave-steps 设置三个分支统一的总更新数。\n' >&2
@@ -182,6 +188,24 @@ case "${DYNAMICS_DATA_SOURCE}" in
   policy|train) ;;
   *) printf -- '--dynamics-data-source 必须为 policy 或 train。\n' >&2; exit 2 ;;
 esac
+case "${EXPERIMENT_VARIANT}" in
+  auto)
+    if [[ "${STAGE}" == "qv" && "${DYNAMICS_DATA_SOURCE}" == "train" ]]; then
+      EXPERIMENT_VARIANT="split_unique"
+    elif [[ "${DYNAMICS_DATA_SOURCE}" == "train" ]]; then
+      EXPERIMENT_VARIANT="split"
+    else
+      EXPERIMENT_VARIANT="shared"
+    fi
+    ;;
+  shared) DYNAMICS_DATA_SOURCE="policy" ;;
+  split|split_unique) DYNAMICS_DATA_SOURCE="train" ;;
+  *) printf -- '--variant 必须为 shared、split 或 split_unique。\n' >&2; exit 2 ;;
+esac
+UNIQUE_CHUNK_ITEMS=0
+if [[ "${EXPERIMENT_VARIANT}" == "split_unique" ]]; then
+  UNIQUE_CHUNK_ITEMS=1
+fi
 NUM_LEAVE_COMPUTE="${NUM_LEAVE_COMPUTE:-${DEFAULT_LEAVE_WINDOW}}"
 case "${ACTOR_TYPE}" in
   categorical_flow) ACTOR_TAG="categorical-flow"; BC_SUBDIR="categorical_flow_bc" ;;
@@ -192,6 +216,13 @@ case "${STAGE}" in
   all|pretrain|qv|eval) ;;
   *) printf -- '--stage 必须为 all、pretrain、qv 或 eval。\n' >&2; exit 2 ;;
 esac
+if [[ -z "${QV_TYPES}" ]]; then
+  if [[ "${STAGE}" == "qv" ]]; then
+    QV_TYPES="all"
+  else
+    QV_TYPES="multi_prefix_transformer"
+  fi
+fi
 case "${EVAL_SPLIT}" in
   validation|test) ;;
   *) printf -- '--eval-split 必须为 validation 或 test。\n' >&2; exit 2 ;;
@@ -274,11 +305,21 @@ if [[ "${LEAVE_POLICY}" == "penalty" ]]; then
   exit 2
 fi
 
-if [[ "${DYNAMICS_DATA_SOURCE}" == "train" ]]; then
-  DEFAULT_OUTPUT_ROOT="saved_models/${ENV_NAME}/QV_suite_dynamic_train/K${CHUNK_SIZE}"
-else
-  DEFAULT_OUTPUT_ROOT="saved_models/${ENV_NAME}/QV_suite/K${CHUNK_SIZE}"
-fi
+case "${EXPERIMENT_VARIANT}" in
+  shared)
+    DEFAULT_OUTPUT_ROOT="saved_models/${ENV_NAME}/QV_suite/K${CHUNK_SIZE}"
+    ;;
+  split)
+    DEFAULT_OUTPUT_ROOT="saved_models/${ENV_NAME}/QV_suite_dynamic_train/K${CHUNK_SIZE}"
+    ;;
+  split_unique)
+    DEFAULT_OUTPUT_ROOT="saved_models/${ENV_NAME}/QV_suite_unique_chunk/K${CHUNK_SIZE}"
+    # BC/Dynamics 与 split 方案共享；候选去重只影响 Q/V 训练和评估。
+    if [[ -z "${OUTPUT_ROOT}" && -z "${SHARED_PRETRAIN_ROOT}" ]]; then
+      SHARED_PRETRAIN_ROOT="saved_models/${ENV_NAME}/QV_suite_dynamic_train/K${CHUNK_SIZE}/shared_pretrain"
+    fi
+    ;;
+esac
 OUTPUT_ROOT="${OUTPUT_ROOT:-${DEFAULT_OUTPUT_ROOT}}"
 SHARED_ROOT="${SHARED_PRETRAIN_ROOT:-${OUTPUT_ROOT}/shared_pretrain}"
 LOG_ROOT="${OUTPUT_ROOT}/logs"
@@ -316,6 +357,7 @@ run_pretrain() {
   local -a command=(env
     "CUDA_VISIBLE_DEVICES=${gpu}" "ENV_NAME=${ENV_NAME}" "ACTOR_TYPE=${ACTOR_TYPE}"
     "DYNAMICS_DATA_SOURCE=${DYNAMICS_DATA_SOURCE}"
+    "UNIQUE_CHUNK_ITEMS=${UNIQUE_CHUNK_ITEMS}"
     "SEED=${seed}" "CUDA=0" "DEVICE=cuda:0" "CHUNK_SIZE=${CHUNK_SIZE}"
     "NUM_LEAVE_COMPUTE=${NUM_LEAVE_COMPUTE}" "LEAVE_THRESHOLD=${LEAVE_THRESHOLD}"
     "MAX_TURN=${MAX_TURN}" "FORCE_LENGTH=${MAX_TURN}" "LEAVE_POLICY=${LEAVE_POLICY}"
@@ -369,6 +411,7 @@ run_qv() {
   local -a command=(env
     "CUDA_VISIBLE_DEVICES=${gpu}" "ENV_NAME=${ENV_NAME}" "ACTOR_TYPE=${ACTOR_TYPE}"
     "DYNAMICS_DATA_SOURCE=${DYNAMICS_DATA_SOURCE}"
+    "UNIQUE_CHUNK_ITEMS=${UNIQUE_CHUNK_ITEMS}"
     "SEED=${seed}" "CUDA=0" "DEVICE=cuda:0" "CHUNK_SIZE=${CHUNK_SIZE}"
     "NUM_LEAVE_COMPUTE=${NUM_LEAVE_COMPUTE}" "LEAVE_THRESHOLD=${LEAVE_THRESHOLD}"
     "MAX_TURN=${MAX_TURN}" "FORCE_LENGTH=${MAX_TURN}" "LEAVE_POLICY=${LEAVE_POLICY}"
@@ -430,6 +473,7 @@ run_rave_eval() {
   local -a command=(env
     "CUDA_VISIBLE_DEVICES=${gpu}" "ENV_NAME=${ENV_NAME}" "ACTOR_TYPE=${ACTOR_TYPE}"
     "DYNAMICS_DATA_SOURCE=${DYNAMICS_DATA_SOURCE}"
+    "UNIQUE_CHUNK_ITEMS=${UNIQUE_CHUNK_ITEMS}"
     "SEED=${seed}" "CUDA=0" "DEVICE=cuda:0" "CHUNK_SIZE=${CHUNK_SIZE}"
     "NUM_LEAVE_COMPUTE=${NUM_LEAVE_COMPUTE}" "LEAVE_THRESHOLD=${LEAVE_THRESHOLD}"
     "MAX_TURN=${MAX_TURN}" "FORCE_LENGTH=${MAX_TURN}" "LEAVE_POLICY=${LEAVE_POLICY}"
