@@ -39,8 +39,16 @@ from examples.our_model.models.acsac_agent import (  # noqa: E402
     DEFAULT_ALL_PREFIX_AUX_WEIGHT,
 )
 from examples.our_model.models.multi_prefix_agent import (  # noqa: E402
-    MULTI_PREFIX_CHECKPOINT_FORMAT,
+    SUPPORTED_MULTI_PREFIX_CHECKPOINT_FORMATS,
     MultiPrefixTransformerAgent,
+    restore_prefix_selection_config,
+)
+from examples.our_model.models.prefix_selection import (  # noqa: E402
+    DEFAULT_PREFIX_RETURN_TOLERANCE,
+    DEFAULT_PREFIX_SELECTION,
+    PrefixSelectionConfig,
+    PrefixUtility,
+    SUPPORTED_PREFIX_SELECTIONS,
 )
 from examples.our_model.models.dorl_reward import DORLRewardModel  # noqa: E402
 from examples.our_model.models.leave_model import RuleBasedLeaveModel  # noqa: E402
@@ -65,7 +73,6 @@ from examples.our_model.models.chunk_value import (  # noqa: E402
     SUPPORTED_CRITIC_BACKBONES,
 )
 from examples.our_model.policy import ActionMapper  # noqa: E402
-from examples.our_model.rave.model import Utility  # noqa: E402
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,10 +89,10 @@ DEFAULT_SAVE_ROOT = "saved_models"
 """默认模型保存根目录。"""
 
 DEFAULT_MULTI_TOP_RATE = 0.8
-"""R/T/D/C 分支冻结主导类别集合时使用的累计频率阈值。"""
+"""独立 RAVE 分支冻结主导类别集合的累计频率阈值。"""
 
 DEFAULT_MULTI_SCALE_SAMPLES = 10_000
-"""R/T/D/C 分支估计固定 R 尺度时抽取的训练 reward 数。"""
+"""独立 RAVE 分支估计固定 R 尺度的训练 reward 采样数。"""
 
 DEFAULT_ACTOR_HIDDEN_DIMS = (256, 256)
 """MVP actor 默认隐藏层维度。"""
@@ -430,7 +437,7 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Critic 网络结构；mlp/transformer 保留 Q/V，"
             "acsac_transformer 使用无独立 V 的单头因果前缀 Q，"
-            "multi_prefix_transformer 使用 R/T/D/C 四头因果前缀 Q。"
+            "multi_prefix_transformer 使用 R/D 双头因果前缀 Q，D 学习 DORL 熵。"
         ),
     )
     parser.add_argument(
@@ -463,34 +470,46 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--prefix_selection",
+        choices=SUPPORTED_PREFIX_SELECTIONS,
+        default=DEFAULT_PREFIX_SELECTION,
+        help="双头前缀选择；默认 lexicographic 为回报容差→长期熵，weighted 为双头加权消融。",
+    )
+    parser.add_argument(
+        "--prefix_return_tolerance",
+        type=float,
+        default=DEFAULT_PREFIX_RETURN_TOLERANCE,
+        help="筛选回报容差比例 alpha，epsilon=alpha*abs(当前最佳回报Q)，默认 0.01。",
+    )
+    parser.add_argument(
         "--eta_t",
         type=float,
         default=None,
-        help="multi_prefix_transformer 的展示长度业务权重；未设置时为 0.2。",
+        help="独立 RAVE 分支的长度权重；不用于 R/D 双头策略。",
     )
     parser.add_argument(
         "--eta_d",
         type=float,
         default=None,
-        help="multi_prefix_transformer 的 MCD 改善业务权重；未设置时为 0.2。",
+        help="双头 weighted 消融的熵价值权重；不影响默认回报容差筛选。",
     )
     parser.add_argument(
         "--eta_c",
         type=float,
         default=None,
-        help="multi_prefix_transformer 的非负规划成本业务权重；未设置时为 0.05。",
+        help="独立 RAVE 分支的成本权重；不用于 R/D 双头策略。",
     )
     parser.add_argument(
         "--top_rate",
         type=float,
         default=DEFAULT_MULTI_TOP_RATE,
-        help="冻结 MCD 主导类别集合的累计频率阈值。",
+        help="独立 RAVE 分支的 MCD 主导类别阈值；双头熵训练不使用。",
     )
     parser.add_argument(
         "--scale_samples",
         type=int,
         default=DEFAULT_MULTI_SCALE_SAMPLES,
-        help="估计四头固定 R 尺度时的训练 reward 采样数。",
+        help="独立 RAVE 分支的尺度采样数；双头熵训练不使用。",
     )
     parser.add_argument(
         "--actor_type", choices=["categorical", "categorical_flow"],
@@ -626,9 +645,12 @@ def apply_checkpoint_model_config(
     if checkpoint.get("format") not in {
         "mac_origin_precomputed_state_v2",
         ACSAC_CHECKPOINT_FORMAT,
-        MULTI_PREFIX_CHECKPOINT_FORMAT,
+        *SUPPORTED_MULTI_PREFIX_CHECKPOINT_FORMATS,
     }:
-        raise ValueError("Old StateTracker checkpoints are incompatible; retrain MAC_origin.")
+        raise ValueError(
+            "Incompatible checkpoint; old four-head Q requires R/D retraining; "
+            "old StateTracker also requires retraining."
+        )
     config = checkpoint["config"]
     for key in ("chunk_size", "window_size", "gamma", "actor_hidden_dims",
                 "value_hidden_dims", "dynamics_hidden_dims", "state_representation",
@@ -652,6 +674,17 @@ def apply_checkpoint_model_config(
         for key in ("eta_t", "eta_d", "eta_c", "top_rate", "scale_samples"):
             if key in config:
                 setattr(args, key, config[key])
+        if checkpoint.get("format") in SUPPORTED_MULTI_PREFIX_CHECKPOINT_FORMATS:
+            selection = restore_prefix_selection_config(checkpoint)
+            args.prefix_selection = selection.mode
+            args.prefix_return_tolerance = selection.return_tolerance
+            # 双头必须恢复训练时的熵信号配置，防止评估 CLI 改变 R/D 定义。
+            for key in (
+                "use_entropy_reward", "entropy_window", "feature_level", "is_sorted",
+                "lambda_entropy", "lambda_variance", "use_uncertainty_penalty",
+            ):
+                if key in config:
+                    setattr(args, key, config[key])
     for key in (
         "flow_steps", "flow_sample_batch_size", "flow_temperature",
         "flow_positive_weight",
@@ -883,8 +916,7 @@ def build_agent(
     state_dim: int,
     reward_model: DORLRewardModel | None = None,
     leave_model: RuleBasedLeaveModel | None = None,
-    multi_prefix_utility: Utility | None = None,
-    dominant_hits: torch.Tensor | None = None,
+    multi_prefix_utility: PrefixUtility | None = None,
 ) -> mac_agent_module.MACAgent:
     """构造 MACAgent。
 
@@ -895,8 +927,7 @@ def build_agent(
         state_dim (int): pkl observation 的状态维度。
         reward_model (DORLRewardModel | None): reward 模型，可为空。
         leave_model (RuleBasedLeaveModel | None): leave 模型，可为空。
-        multi_prefix_utility (Utility | None): 四头分支的冻结尺度与权重。
-        dominant_hits (torch.Tensor | None): 四头 D reward 的 item 主导类别命中表。
+        multi_prefix_utility (PrefixUtility | None): R/D 双头固定尺度与诊断权重。
 
     Returns:
         mac_agent_module.MACAgent: 初始化后的 agent。
@@ -922,7 +953,12 @@ def build_agent(
     if agent_class is MultiPrefixTransformerAgent:
         acsac_kwargs.update({
             "utility": multi_prefix_utility,
-            "dominant_hits": dominant_hits,
+            "prefix_selection": PrefixSelectionConfig(
+                mode=getattr(args, "prefix_selection", DEFAULT_PREFIX_SELECTION),
+                return_tolerance=getattr(
+                    args, "prefix_return_tolerance", DEFAULT_PREFIX_RETURN_TOLERANCE,
+                ),
+            ),
         })
     agent = agent_class(
         state_dim=state_dim,

@@ -322,15 +322,15 @@ class CausalTransformerPrefixCritic(nn.Module):
 
 
 class MultiHeadCausalTransformerPrefixCritic(CausalTransformerPrefixCritic):
-    """共享因果 Transformer 主干并输出 R/T/D/C 四个前缀 Q。
+    """共享因果 Transformer 主干并输出指定数量的前缀 Q。
 
     网络输入与 :class:`CausalTransformerPrefixCritic` 完全一致。每个动作位置
-    共享同一隐藏表示，最后通过四维线性输出层分别预测反馈、展示长度、MCD
-    改善和规划成本的长期价值，输出形状为 ``(B,K,4)``。
+    共享同一隐藏表示，最后通过线性层预测各目标价值，输出为 ``(B,K,C)``。
+    双头熵策略显式传 C=2；默认 C=4 保持其他既有调用的结构兼容。
     """
 
     num_components = 4
-    """固定的 R/T/D/C 价值分量数。"""
+    """兼容既有调用的默认输出维数；双头策略通过构造参数覆盖。"""
 
     def __init__(
         self,
@@ -341,8 +341,9 @@ class MultiHeadCausalTransformerPrefixCritic(CausalTransformerPrefixCritic):
         num_layers: int = DEFAULT_CRITIC_TRANSFORMER_LAYERS,
         num_heads: int = DEFAULT_CRITIC_TRANSFORMER_HEADS,
         dropout: float = DEFAULT_CRITIC_TRANSFORMER_DROPOUT,
+        num_components: int = 4,
     ) -> None:
-        """初始化四头因果前缀 Q 网络。
+        """初始化指定输出维度的因果前缀 Q 网络。
 
         Args:
             state_dim (int): 状态向量维度。
@@ -352,11 +353,15 @@ class MultiHeadCausalTransformerPrefixCritic(CausalTransformerPrefixCritic):
             num_layers (int): 编码层数。
             num_heads (int): 注意力头数。
             dropout (float): dropout 概率，范围 ``[0,1)``。
+            num_components (int): 价值头数，必须为正整数。
 
         Raises:
             ValueError: 网络维度或 dropout 配置不合法时由父类抛出。
         """
 
+        if not isinstance(num_components, int) or num_components <= 0:
+            raise ValueError("num_components must be a positive integer.")
+        self.num_components = num_components
         super().__init__(
             state_dim=state_dim,
             action_dim=action_dim,
@@ -372,7 +377,7 @@ class MultiHeadCausalTransformerPrefixCritic(CausalTransformerPrefixCritic):
         )
 
     def forward(self, states: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
-        """计算所有前缀的四分量 Q 值。
+        """计算所有前缀的多分量 Q 值。
 
         Args:
             states (torch.Tensor): 状态，形状 ``(B,state_dim)``。
@@ -380,7 +385,7 @@ class MultiHeadCausalTransformerPrefixCritic(CausalTransformerPrefixCritic):
                 ``(B,K*action_dim)`` 或 ``(B,K,action_dim)``。
 
         Returns:
-            torch.Tensor: 四头前缀价值，形状 ``(B,K,4)``。
+            torch.Tensor: 多头前缀价值，形状 ``(B,K,num_components)``。
 
         Raises:
             ValueError: 输入形状与父类网络配置不一致时抛出。

@@ -1,9 +1,9 @@
-"""在 ACSAC fresh imagined rollout 上训练 R/T/D/C 四头前缀 Q。"""
+"""在 ACSAC fresh imagined rollout 上训练 R/D 双头前缀 Q。"""
 
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -28,22 +28,51 @@ from examples.our_model.models.mac_agent import (
     RolloutHistoryState,
     RolloutResult,
 )
-from examples.our_model.rave.model import NUM_COMPONENTS, Utility
-from examples.our_model.rave.state import COMPONENTS
+from examples.our_model.models.prefix_selection import (
+    DEFAULT_MULTI_SCALES,
+    DEFAULT_MULTI_WEIGHTS,
+    NUM_PREFIX_COMPONENTS,
+    PREFIX_COMPONENTS,
+    PrefixSelectionConfig,
+    PrefixUtility,
+    select_prefix_indices,
+)
 
-MULTI_PREFIX_CHECKPOINT_FORMAT = "model_based_multi_prefix_transformer_v1"
-"""模型化 R/T/D/C 四头 Transformer 分支的 checkpoint 格式。"""
+MULTI_PREFIX_CHECKPOINT_FORMAT = "model_based_multi_prefix_transformer_v4_entropy_rd"
+"""R/D 双头熵奖励格式，与原 MCD 四头权重不兼容，必须重新训练 Q。"""
+SUPPORTED_MULTI_PREFIX_CHECKPOINT_FORMATS = (MULTI_PREFIX_CHECKPOINT_FORMAT,)
+DIVERSITY_REWARD_DEFINITION = "dorl_step_entropy_v1"
+"""D 使用 rollout 记录的原始 DORL 熵项，不乘 lambda_entropy，不使用 MCD。"""
 
-DEFAULT_MULTI_WEIGHTS = (1.0, 0.2, 0.2, -0.05)
-"""R/T/D/C 默认业务权重；成本头只在综合评分时取负号。"""
 
-DEFAULT_MULTI_SCALES = (1.0, 1.0, 1.0, 1.0)
-"""加载 checkpoint 前使用的安全占位尺度；正式训练会传入冻结尺度。"""
+def restore_prefix_selection_config(checkpoint: Dict[str, object]) -> PrefixSelectionConfig:
+    """恢复双头 checkpoint 的选择规则，拒绝混用旧双头语义。
+
+    Args:
+        checkpoint (Dict[str, object]): v4 双头权重及选择元数据。
+
+    Returns:
+        PrefixSelectionConfig: 训练时保存的回报容差与选择模式。
+
+    Raises:
+        ValueError: 格式、分量或熵奖励定义不匹配，或元数据缺失。
+    """
+
+    if checkpoint.get("format") != MULTI_PREFIX_CHECKPOINT_FORMAT:
+        raise ValueError("R/D entropy Q requires a v4 checkpoint; retrain old four-head Q.")
+    if tuple(checkpoint.get("components", ())) != PREFIX_COMPONENTS:
+        raise ValueError("Checkpoint must contain exactly the R/D components.")
+    if checkpoint.get("diversity_reward_definition") != DIVERSITY_REWARD_DEFINITION:
+        raise ValueError("Checkpoint diversity reward definition is incompatible.")
+    selection_state = checkpoint.get("prefix_selection")
+    if not isinstance(selection_state, dict):
+        raise ValueError("Multi-prefix checkpoint is missing selection metadata.")
+    return PrefixSelectionConfig(**selection_state)
 
 
 @dataclass
 class MultiAdaptiveTrajectoryStep:
-    """四头自适应 imagined rollout 的一个宏动作决策。
+    """双头自适应 imagined rollout 的一个宏动作决策。
 
     Attributes:
         states (torch.Tensor): chunk 起点状态，形状 ``(B,state_dim)``。
@@ -52,10 +81,10 @@ class MultiAdaptiveTrajectoryStep:
         selected_lengths (torch.Tensor): 每行选中的执行长度，形状 ``(B,)``。
         rollout (RolloutResult): 当前宏动作的逐步执行结果。
         active (torch.Tensor): 当前 chunk 起点是否仍可决策，形状 ``(B,)``。
-        chunk_discount (torch.Tensor): ``gamma^effective_steps``，形状 ``(B,)``。
-        component_rewards (torch.Tensor): R/T/D/C chunk 回报，形状 ``(B,4)``。
-        bootstrap_values (torch.Tensor): 同一续接动作的 target-Q 四分量，
-            形状 ``(B,4)``。
+        chunk_discount (torch.Tensor): 各头的环境步折扣，形状 ``(B,2)``。
+        component_rewards (torch.Tensor): R/D chunk 回报，形状 ``(B,2)``。
+        bootstrap_values (torch.Tensor): 同一续接动作的 target-Q 双分量，
+            形状 ``(B,2)``。
     """
 
     states: torch.Tensor
@@ -67,11 +96,12 @@ class MultiAdaptiveTrajectoryStep:
     chunk_discount: torch.Tensor
     component_rewards: torch.Tensor
     bootstrap_values: torch.Tensor
+    selection_metrics: Dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 @dataclass
 class MultiAdaptiveTrajectoryRollout:
-    """包含可变长度宏动作与四分量回报的 imagined trajectory。
+    """包含可变长度宏动作与双分量回报的 imagined trajectory。
 
     Attributes:
         steps (list[MultiAdaptiveTrajectoryStep]): 逐 chunk 决策记录。
@@ -86,13 +116,13 @@ class MultiAdaptiveTrajectoryRollout:
 
 @dataclass
 class MultiAllPrefixOneStepTarget:
-    """同一候选所有合法前缀的 R/T/D/C 一步 target-Q 标签。
+    """同一候选所有合法前缀的 R/D 一步 target-Q 标签。
 
     Attributes:
-        values (torch.Tensor): 一步 target-Q，形状 ``(B,K,4)``。
+        values (torch.Tensor): 一步 target-Q，形状 ``(B,K,2)``。
         valid (torch.Tensor): 合法且起点活跃的前缀 mask，形状 ``(B,K)``。
-        rewards (torch.Tensor): 各前缀自身的四分量 chunk 回报，
-            形状 ``(B,K,4)``。
+        rewards (torch.Tensor): 各前缀自身的双分量 chunk 回报，
+            形状 ``(B,K,2)``。
         effective_steps (torch.Tensor): 各前缀实际执行步数，形状 ``(B,K)``。
         done (torch.Tensor): 各前缀末端终止标记，形状 ``(B,K)``。
     """
@@ -105,12 +135,13 @@ class MultiAllPrefixOneStepTarget:
 
 
 class MultiPrefixTransformerAgent(ACSACTransformerAgent):
-    """完全复用 ACSAC 训练骨架的 R/T/D/C 四头前缀 Q agent。
+    """完全复用 ACSAC 训练骨架的 R/D 双头前缀 Q agent。
 
     Actor、Dynamics、DORL shaped R、退出机制、离线任意起点和 fresh imagined
     rollout 均与单头 :class:`ACSACTransformerAgent` 一致。不同之处仅为：critic
-    输出 R/T/D/C 四个长期价值；选择和 bootstrap 使用冻结综合效用的同一个
-    ``(candidate,H)``；训练标签额外从实际展示与完整会话 MCD 记账构造 T/D/C。
+    输出 R/D 两个长期价值；选择和 bootstrap 复用同一个前缀选择器，
+    默认先按回报比例容差筛选，再最大化长期熵价值；weighted 为双头加权消融。
+    两头均使用原 gamma，R 与单头一致，D 不使用 MCD 或类别热度资产。
     """
 
     def __init__(
@@ -121,11 +152,11 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         critic_transformer_heads: int = DEFAULT_CRITIC_TRANSFORMER_HEADS,
         critic_transformer_dropout: float = DEFAULT_CRITIC_TRANSFORMER_DROPOUT,
         all_prefix_aux_weight: float = DEFAULT_ALL_PREFIX_AUX_WEIGHT,
-        utility: Optional[Utility] = None,
-        dominant_hits: Optional[torch.Tensor] = None,
+        utility: Optional[PrefixUtility] = None,
+        prefix_selection: Optional[PrefixSelectionConfig] = None,
         **kwargs: object,
     ) -> None:
-        """初始化共享 Actor/Dynamics 和 online/target 四头 Q。
+        """初始化共享 Actor/Dynamics 和 online/target 双头 Q。
 
         Args:
             *args (object): 传给单头 ACSAC agent 的位置参数。
@@ -134,14 +165,14 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             critic_transformer_heads (int): Transformer attention head 数。
             critic_transformer_dropout (float): dropout 概率。
             all_prefix_aux_weight (float): 全合法前缀一步辅助 MSE 权重。
-            utility (Optional[Utility]): 冻结 R/T/D/C 尺度与业务权重；为空时
+            utility (Optional[PrefixUtility]): 冻结 R/D 尺度与业务权重；为空时
                 使用只供 checkpoint 加载前占位的默认值。
-            dominant_hits (Optional[torch.Tensor]): 每个内部 item 是否命中冻结
-                主导类别，形状 ``(num_items,)``；为空时初始化为全假。
+            prefix_selection (Optional[PrefixSelectionConfig]): 训练及 TD 续接共用
+                的选择配置；为空时回报使用 1% 比例容差。
             **kwargs (object): 传给单头 ACSAC agent 的其余参数。
 
         Raises:
-            ValueError: 当主导类别命中表形状或数值不合法时抛出。
+            ValueError: 当网络、效用或选择配置不合法时抛出。
         """
 
         super().__init__(
@@ -161,45 +192,86 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             num_layers=critic_transformer_layers,
             num_heads=critic_transformer_heads,
             dropout=critic_transformer_dropout,
+            num_components=NUM_PREFIX_COMPONENTS,
         ).to(self.device)
         self.target_critic = copy.deepcopy(self.critic).to(self.device)
         self.target_critic.requires_grad_(False)
         self.critic_backbone = CRITIC_BACKBONE_MULTI_PREFIX_TRANSFORMER
-        self.utility = utility or Utility(
+        self.utility = utility or PrefixUtility(
             scales=DEFAULT_MULTI_SCALES,
             weights=DEFAULT_MULTI_WEIGHTS,
         )
-        resolved_hits = (
-            torch.zeros(self.num_items, dtype=torch.bool)
-            if dominant_hits is None
-            else torch.as_tensor(dominant_hits, dtype=torch.bool)
-        )
-        if resolved_hits.shape != (self.num_items,):
-            raise ValueError(
-                "dominant_hits must have shape "
-                f"({self.num_items},), got {tuple(resolved_hits.shape)}."
-            )
-        self.register_buffer(
-            "dominant_hits",
-            resolved_hits.to(self.device),
-        )
+        self.prefix_selection = prefix_selection or PrefixSelectionConfig()
+        self.last_prefix_selection_metrics: Dict[str, torch.Tensor] = {}
 
     def _score_components(self, components: torch.Tensor) -> torch.Tensor:
-        """按冻结尺度和业务权重合成 R/T/D/C 长期价值。
+        """按冻结尺度和业务权重合成 R/D 长期价值。
 
         Args:
-            components (torch.Tensor): 末维必须为四的价值张量。
+            components (torch.Tensor): 末维必须为二的价值张量。
 
         Returns:
             torch.Tensor: 移除末维后的综合效用分数。
 
         Raises:
-            ValueError: 当输入末维不是 R/T/D/C 四分量时抛出。
+            ValueError: 当输入末维不是 R/D 双分量时抛出。
         """
 
-        if components.shape[-1] != NUM_COMPONENTS:
-            raise ValueError("components must end with four R/T/D/C values.")
+        if components.shape[-1] != NUM_PREFIX_COMPONENTS:
+            raise ValueError("components must end with two R/D values.")
         return self.utility.scalarize(components)
+
+    @property
+    def component_gammas(self) -> tuple[float, ...]:
+        """返回 R/D 相同的环境步折扣率 gamma。
+
+        Returns:
+            tuple[float, ...]: 用于即时奖励和所有 bootstrap 路径的两个折扣率。
+        """
+
+        return (self.gamma,) * NUM_PREFIX_COMPONENTS
+
+    def _component_discounts(self, effective_steps: torch.Tensor) -> torch.Tensor:
+        """将实际环境步数映射为逐头折扣，末维新增两个分量。
+
+        Args:
+            effective_steps (torch.Tensor): 非负环境步数，任意批次形状。
+
+        Returns:
+            torch.Tensor: 形状 ``(*effective_steps.shape,2)`` 的逐头折扣。
+        """
+
+        gammas = effective_steps.new_tensor(self.component_gammas, dtype=torch.float32)
+        return gammas.pow(effective_steps.float().unsqueeze(-1))
+
+    def _select_prefix_indices(
+        self,
+        components: torch.Tensor,
+        budgets: torch.Tensor,
+    ) -> tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """统一部署、rollout 和 target-Q 使用的合法前缀选择规则。
+
+        Args:
+            components (torch.Tensor): (候选数,B,K,2) 的共同候选 Q。
+            budgets (torch.Tensor): 每个状态允许执行的最大 H，形状 (B,)。
+
+        Returns:
+            tuple[torch.Tensor, Dict[str, torch.Tensor]]: 展平候选索引与筛选诊断。
+        """
+
+        batch_size = components.shape[1]
+        prefix_lengths = torch.arange(1, self.chunk_size + 1, device=components.device)
+        legal = prefix_lengths.view(1, 1, -1) <= budgets.view(1, -1, 1)
+        legal = legal.expand(components.shape[:-1])
+        flattened = components.permute(1, 0, 2, 3).reshape(
+            batch_size, -1, NUM_PREFIX_COMPONENTS,
+        )
+        return select_prefix_indices(
+            flattened,
+            legal.permute(1, 0, 2).reshape(batch_size, -1),
+            self.prefix_selection,
+            self.utility,
+        )
 
     @torch.no_grad()
     def select_adaptive_chunks(
@@ -210,7 +282,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         execution_budgets: Optional[torch.Tensor] = None,
         critic: Optional[nn.Module] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """用四头综合分数联合选择唯一候选和合法执行长度。
+        """用配置中的共同规则选择唯一候选和合法执行长度。
 
         Args:
             states (torch.Tensor): 状态，形状 ``(B,state_dim)``。
@@ -245,9 +317,8 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             num_candidates,
             batch_size,
             self.chunk_size,
-            NUM_COMPONENTS,
+            NUM_PREFIX_COMPONENTS,
         )
-        scores = self._score_components(q_components)
         if execution_budgets is None:
             budgets = torch.full(
                 (batch_size,),
@@ -264,12 +335,9 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 raise ValueError("execution_budgets must have shape (B,).")
             if torch.any(budgets < 1) or torch.any(budgets > self.chunk_size):
                 raise ValueError("execution_budgets must lie in [1, chunk_size].")
-        prefix_lengths = torch.arange(1, self.chunk_size + 1, device=self.device)
-        scores = scores.masked_fill(
-            prefix_lengths.view(1, 1, -1) > budgets.view(1, -1, 1),
-            -torch.inf,
+        flat_indices, self.last_prefix_selection_metrics = self._select_prefix_indices(
+            q_components, budgets,
         )
-        flat_indices = scores.permute(1, 0, 2).reshape(batch_size, -1).argmax(1)
         candidate_indices = torch.div(
             flat_indices,
             self.chunk_size,
@@ -290,7 +358,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         num_samples: int,
         repeat_policy: str,
     ) -> torch.Tensor:
-        """在 target Q 上用同一个综合 argmax 返回四分量续接价值。
+        """在 target Q 上用同一筛选规则返回同一个动作的双分量续接价值。
 
         Args:
             history_state (RolloutHistoryState): 前缀末端历史状态。
@@ -298,7 +366,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             repeat_policy (str): 重复推荐处理策略。
 
         Returns:
-            torch.Tensor: 同一被选续接动作的 R/T/D/C target Q，形状 ``(B,4)``。
+            torch.Tensor: 同一被选续接动作的 R/D target Q，形状 ``(B,2)``。
         """
 
         terminal = history_state.terminated.clone()
@@ -327,21 +395,14 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             num_candidates,
             batch_size,
             self.chunk_size,
-            NUM_COMPONENTS,
+            NUM_PREFIX_COMPONENTS,
         )
-        scores = self._score_components(q_components)
         budgets = self._execution_budgets(history_state)
-        prefix_lengths = torch.arange(1, self.chunk_size + 1, device=self.device)
-        scores = scores.masked_fill(
-            prefix_lengths.view(1, 1, -1) > budgets.view(1, -1, 1),
-            -torch.inf,
-        )
-        flat_scores = scores.permute(1, 0, 2).reshape(batch_size, -1)
-        flat_indices = flat_scores.argmax(dim=1)
+        flat_indices, _ = self._select_prefix_indices(q_components, budgets)
         flattened_components = q_components.permute(1, 0, 2, 3).reshape(
             batch_size,
             -1,
-            NUM_COMPONENTS,
+            NUM_PREFIX_COMPONENTS,
         )
         row_indices = torch.arange(batch_size, device=self.device)
         selected_components = flattened_components[row_indices, flat_indices]
@@ -351,128 +412,40 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             selected_components,
         )
 
-    def _initial_component_counts(
-        self,
-        batch: Dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """从离线任意起点的完整会话历史恢复 MCD 的 n/k 计数。
+    def _component_chunk_rewards(self, rollout: RolloutResult) -> torch.Tensor:
+        """按实际展示区间汇总不变的 R 奖励及原始 DORL 逐步熵。
 
         Args:
-            batch (Dict[str, torch.Tensor]): 必须包含 padding 为 -1 的
-                ``leave_history_item_ids``，其宽度由 runner 设为 ``max_turn``。
+            rollout (RolloutResult): 提供 (B,K) 奖励、熵和实际执行掩码。
+                非执行位置不参与计算；有效位置的奖励与熵必须有限。
 
         Returns:
-            tuple[torch.Tensor, torch.Tensor]: 已展示 item 数 n 和主导类别命中数 k，
-            均为形状 ``(B,)`` 的 long tensor。
+            torch.Tensor: (B,2) 的折扣块回报，顺序为 R/D。
 
         Raises:
-            ValueError: 当历史 item ID 超出内部目录时抛出。
+            ValueError: 输入形状、布尔掩码或有效位置的数值非法。
         """
 
-        history_ids = self._batch_tensor(batch, "leave_history_item_ids").long()
-        valid = history_ids >= 0
-        if torch.any(history_ids[valid] >= self.num_items):
-            raise ValueError("leave history contains an item outside the catalog.")
-        safe_ids = history_ids.clamp_min(0)
-        item_counts = valid.long().sum(dim=1)
-        dominant_counts = (
-            self.dominant_hits[safe_ids].long() * valid.long()
-        ).sum(dim=1)
-        return item_counts, dominant_counts
-
-    def _component_chunk_rewards(
-        self,
-        rollout: RolloutResult,
-        start_item_counts: torch.Tensor,
-        start_dominant_counts: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """按实际执行序列构造 R/T/D/C chunk 回报并更新 MCD 计数。
-
-        R 直接复用当前 ACSAC/DORL 的逐步 reward；T 每个实际展示为 1；D 为
-        ``F_{t+1}-F_t``；C 仅在当前新 chunk 的首次实际展示为 1。四分量均按
-        环境步 gamma 折扣后在 chunk 内求和。
-
-        Args:
-            rollout (RolloutResult): 当前 chunk 的逐步执行结果。
-            start_item_counts (torch.Tensor): chunk 起点完整会话展示数 n。
-            start_dominant_counts (torch.Tensor): chunk 起点主导类别命中数 k。
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ``(B,4)`` chunk 回报、
-            chunk 末 n 和 chunk 末 k。
-
-        Raises:
-            ValueError: 当计数形状与 rollout batch 不一致时抛出。
-        """
-
-        batch_size = rollout.step_rewards.shape[0]
-        expected_shape = (batch_size,)
+        rewards = rollout.step_rewards
+        entropy = rollout.entropy_rewards
+        valid = rollout.chunk_valid
         if (
-            tuple(start_item_counts.shape) != expected_shape
-            or tuple(start_dominant_counts.shape) != expected_shape
+            rewards.ndim != 2 or rewards.shape[1] != self.chunk_size
+            or entropy.shape != rewards.shape or valid.shape != rewards.shape
+            or valid.dtype != torch.bool
         ):
-            raise ValueError("MCD count tensors must have shape (B,).")
-        item_counts = start_item_counts.clone()
-        dominant_counts = start_dominant_counts.clone()
-        diversity_rewards = rollout.step_rewards.new_zeros(
-            batch_size,
-            self.chunk_size,
+            raise ValueError("Rewards, entropy and boolean mask must have shape (B,K).")
+        step_components = torch.stack((rewards, entropy), dim=-1)
+        if not bool((torch.isfinite(step_components).all(dim=-1) | ~valid).all()):
+            raise ValueError("Executed reward and entropy values must be finite.")
+        # 先清零未执行位置，避免 NaN padding 通过乘零污染标签。
+        step_components = torch.where(
+            valid.unsqueeze(-1), step_components, torch.zeros_like(step_components),
         )
-        safe_ids = rollout.selected_item_ids.clamp_min(0)
-        for position in range(self.chunk_size):
-            valid = rollout.chunk_valid[:, position]
-            previous_fraction = torch.where(
-                item_counts > 0,
-                1.0 - dominant_counts.float() / item_counts.clamp_min(1).float(),
-                torch.zeros_like(item_counts, dtype=torch.float32),
-            )
-            next_item_counts = item_counts + valid.long()
-            next_dominant_counts = dominant_counts + (
-                self.dominant_hits[safe_ids[:, position]].long() * valid.long()
-            )
-            next_fraction = torch.where(
-                next_item_counts > 0,
-                1.0
-                - next_dominant_counts.float()
-                / next_item_counts.clamp_min(1).float(),
-                torch.zeros_like(next_item_counts, dtype=torch.float32),
-            )
-            diversity_rewards[:, position] = torch.where(
-                valid,
-                next_fraction - previous_fraction,
-                torch.zeros_like(next_fraction),
-            )
-            item_counts = next_item_counts
-            dominant_counts = next_dominant_counts
-
-        valid_float = rollout.chunk_valid.to(dtype=rollout.step_rewards.dtype)
-        length_rewards = valid_float
-        cost_rewards = torch.zeros_like(valid_float)
-        cost_rewards[:, 0] = valid_float[:, 0]
-        step_components = torch.stack(
-            (
-                rollout.step_rewards,
-                length_rewards,
-                diversity_rewards,
-                cost_rewards,
-            ),
-            dim=-1,
+        step_discounts = self._component_discounts(
+            torch.arange(self.chunk_size, device=self.device),
         )
-        step_discounts = torch.as_tensor(
-            self.gamma,
-            dtype=step_components.dtype,
-            device=self.device,
-        ).pow(
-            torch.arange(
-                self.chunk_size,
-                dtype=step_components.dtype,
-                device=self.device,
-            )
-        )
-        component_returns = (
-            step_components * step_discounts.view(1, -1, 1)
-        ).sum(dim=1)
-        return component_returns, item_counts, dominant_counts
+        return (step_components * step_discounts.unsqueeze(0)).sum(dim=1)
 
     @torch.no_grad()
     def rollout_adaptive_trajectory(
@@ -483,7 +456,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         repeat_policy: str,
         leave_policy: str,
     ) -> MultiAdaptiveTrajectoryRollout:
-        """生成与单头 ACSAC 相同路径、但携带四分量回报的 imagined rollout。
+        """生成与单头 ACSAC 相同路径、但携带双分量回报的 imagined rollout。
 
         Args:
             batch (Dict[str, torch.Tensor]): 离线任意起点训练 batch。
@@ -493,7 +466,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             leave_policy (str): 退出机制处理策略。
 
         Returns:
-            MultiAdaptiveTrajectoryRollout: 四分量逐 chunk 轨迹及统计。
+            MultiAdaptiveTrajectoryRollout: 双分量逐 chunk 轨迹及统计。
 
         Raises:
             ValueError: 当 rollout 深度或重复策略非法时抛出。
@@ -507,16 +480,17 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         history_state = self._initial_history_state(batch)
         if repeat_policy == REPEAT_POLICY_MASK:
             self._reset_local_rollout_recommended_mask(history_state)
-        item_counts, dominant_counts = self._initial_component_counts(batch)
         batch_size = int(history_state.states.shape[0])
         steps: list[MultiAdaptiveTrajectoryStep] = []
-        trajectory_utility = torch.zeros(batch_size, device=self.device)
+        trajectory_components = torch.zeros(
+            batch_size, NUM_PREFIX_COMPONENTS, device=self.device,
+        )
         executed_chunks = torch.zeros(
             batch_size,
             dtype=torch.long,
             device=self.device,
         )
-        cumulative_discount = torch.ones(batch_size, device=self.device)
+        cumulative_discount = torch.ones_like(trajectory_components)
         for _ in range(rollout_depth):
             if repeat_policy == REPEAT_POLICY_MASK:
                 active, candidate_mask = self._prepare_rollout_sampling_mask(
@@ -541,14 +515,9 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 leave_policy=leave_policy,
                 execution_lengths=selected_lengths,
             )
-            component_rewards, item_counts, dominant_counts = (
-                self._component_chunk_rewards(
-                    result,
-                    item_counts,
-                    dominant_counts,
-                )
-            )
-            chunk_discount = self.gamma ** result.effective_steps.float()
+            component_rewards = self._component_chunk_rewards(result)
+            selection_metrics = dict(self.last_prefix_selection_metrics)
+            chunk_discount = self._component_discounts(result.effective_steps)
             bootstrap_values = self._target_state_values(
                 next_history_state,
                 num_samples=num_samples,
@@ -564,18 +533,19 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 chunk_discount=chunk_discount,
                 component_rewards=component_rewards,
                 bootstrap_values=bootstrap_values,
+                selection_metrics=selection_metrics,
             ))
-            trajectory_utility += (
+            trajectory_components += (
                 cumulative_discount
-                * self._score_components(component_rewards)
-                * active.float()
+                * component_rewards
+                * active.float().unsqueeze(1)
             )
             executed_chunks += active.long()
             cumulative_discount *= chunk_discount
             history_state = next_history_state
         return MultiAdaptiveTrajectoryRollout(
             steps=steps,
-            trajectory_utility=trajectory_utility,
+            trajectory_utility=self._score_components(trajectory_components),
             executed_chunks=executed_chunks,
         )
 
@@ -584,14 +554,14 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         trajectory: MultiAdaptiveTrajectoryRollout,
         lambda_chunk: float,
     ) -> torch.Tensor:
-        """为 selected-H 的四个头构造共同策略下完整 chunk TD(lambda)。
+        """为 selected-H 的两个头构造共同策略下完整 chunk TD(lambda)。
 
         Args:
             trajectory (MultiAdaptiveTrajectoryRollout): fresh imagined trajectory。
             lambda_chunk (float): chunk TD(lambda) 系数，范围 ``[0,1]``。
 
         Returns:
-            torch.Tensor: 首个 selected-H 的 R/T/D/C 标签，形状 ``(B,4)``。
+            torch.Tensor: 首个 selected-H 的 R/D 标签，形状 ``(B,2)``。
 
         Raises:
             ValueError: 当 lambda 不在 ``[0,1]`` 时抛出。
@@ -608,7 +578,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             )
             continuation = step.component_rewards + (
                 not_done.unsqueeze(1)
-                * step.chunk_discount.unsqueeze(1)
+                * step.chunk_discount
                 * mixed_bootstrap
             )
         return continuation.detach()
@@ -622,7 +592,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         repeat_policy: str,
         leave_policy: str,
     ) -> MultiAllPrefixOneStepTarget:
-        """向量化构造所有合法 H 的独立 R/T/D/C 一步 target-Q。
+        """向量化构造所有合法 H 的独立 R/D 一步 target-Q。
 
         Args:
             batch (Dict[str, torch.Tensor]): 离线任意起点 batch。
@@ -632,7 +602,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             leave_policy (str): 退出机制处理策略。
 
         Returns:
-            MultiAllPrefixOneStepTarget: ``(B,K,4)`` 标签和合法 mask。
+            MultiAllPrefixOneStepTarget: ``(B,K,2)`` 标签和合法 mask。
 
         Raises:
             ValueError: 当候选数、策略或首步张量形状非法时抛出。
@@ -674,9 +644,6 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             dim=0,
         )
         expanded_lengths = prefix_lengths.repeat(batch_size)
-        item_counts, dominant_counts = self._initial_component_counts(batch)
-        item_counts = item_counts.repeat_interleave(self.chunk_size)
-        dominant_counts = dominant_counts.repeat_interleave(self.chunk_size)
 
         original_user_ids = self._batch_user_ids
         batch_user_ids = self._batch_tensor(batch, "user_id").long().view(-1)
@@ -689,11 +656,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 leave_policy=leave_policy,
                 execution_lengths=expanded_lengths,
             )
-            component_rewards, _, _ = self._component_chunk_rewards(
-                prefix_rollout,
-                item_counts,
-                dominant_counts,
-            )
+            component_rewards = self._component_chunk_rewards(prefix_rollout)
             next_values = self._target_state_values(
                 next_history,
                 num_samples=num_samples,
@@ -701,23 +664,23 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             )
         finally:
             self._batch_user_ids = original_user_ids
-        chunk_discount = self.gamma ** prefix_rollout.effective_steps.float()
+        chunk_discount = self._component_discounts(prefix_rollout.effective_steps)
         flat_targets = component_rewards + (
             (1.0 - prefix_rollout.done_chunks.float()).unsqueeze(1)
-            * chunk_discount.unsqueeze(1)
+            * chunk_discount
             * next_values
         )
         return MultiAllPrefixOneStepTarget(
             values=flat_targets.reshape(
                 batch_size,
                 self.chunk_size,
-                NUM_COMPONENTS,
+                NUM_PREFIX_COMPONENTS,
             ).detach(),
             valid=valid,
             rewards=component_rewards.reshape(
                 batch_size,
                 self.chunk_size,
-                NUM_COMPONENTS,
+                NUM_PREFIX_COMPONENTS,
             ),
             effective_steps=prefix_rollout.effective_steps.reshape(
                 batch_size,
@@ -731,21 +694,21 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         predictions: torch.Tensor,
         targets: torch.Tensor,
     ) -> torch.Tensor:
-        """对四头残差按冻结尺度归一化后计算等权 MSE 和。
+        """对双头残差按冻结尺度归一化后计算等权 MSE 和。
 
         Args:
-            predictions (torch.Tensor): 末维为四的 online Q。
+            predictions (torch.Tensor): 末维为二的 online Q。
             targets (torch.Tensor): 与预测同形状的停止梯度标签。
 
         Returns:
-            torch.Tensor: 先对四头求和、再对样本求平均的标量损失。
+            torch.Tensor: 先对双头求和、再对样本求平均的标量损失。
 
         Raises:
-            ValueError: 当预测和目标形状不同或末维不是四时抛出。
+            ValueError: 当预测和目标形状不同或末维不是二时抛出。
         """
 
-        if predictions.shape != targets.shape or predictions.shape[-1] != NUM_COMPONENTS:
-            raise ValueError("predictions and targets must share shape (...,4).")
+        if predictions.shape != targets.shape or predictions.shape[-1] != NUM_PREFIX_COMPONENTS:
+            raise ValueError("predictions and targets must share shape (...,2).")
         scales = predictions.new_tensor(self.utility.scales)
         return ((predictions - targets) / scales).square().sum(dim=-1).mean()
 
@@ -759,7 +722,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         lambda_chunk: float = 1.0,
         leave_policy: str = LEAVE_POLICY_PENALTY,
     ) -> Dict[str, float]:
-        """执行四头 selected-H TD(lambda) 与全前缀一步 TD 联合更新。
+        """执行双头 selected-H TD(lambda) 与全前缀一步 TD 联合更新。
 
         Args:
             batch (Dict[str, torch.Tensor]): 离线任意起点训练 batch。
@@ -771,7 +734,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             leave_policy (str): 退出机制处理策略。
 
         Returns:
-            Dict[str, float]: 四头 loss、Q、目标和 rollout 统计。
+            Dict[str, float]: 双头 loss、Q、目标和 rollout 统计。
 
         Raises:
             RuntimeError: 当 rollout 依赖未配置时抛出。
@@ -820,7 +783,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         gather_indices = (
             first_step.selected_lengths.view(-1, 1, 1)
             .sub(1)
-            .expand(-1, 1, NUM_COMPONENTS)
+            .expand(-1, 1, NUM_PREFIX_COMPONENTS)
         )
         selected_q_components = prefix_q_components.gather(
             dim=1,
@@ -832,9 +795,9 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         )
         if all_prefix_target is None:
             all_prefix_aux_loss = prefix_q_components.sum() * 0.0
-            valid_prefix_q = prefix_q_components.new_empty((0, NUM_COMPONENTS))
+            valid_prefix_q = prefix_q_components.new_empty((0, NUM_PREFIX_COMPONENTS))
             valid_prefix_targets = prefix_q_components.new_empty(
-                (0, NUM_COMPONENTS),
+                (0, NUM_PREFIX_COMPONENTS),
             )
             legal_prefixes_mean = 0.0
         else:
@@ -910,9 +873,17 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 first_rollout.exact_repeat_ratio.cpu()
             ),
         }
+        for name, values in first_step.selection_metrics.items():
+            active_values = values[first_step.active]
+            metrics[f"selection/{name}"] = (
+                float(active_values.mean().cpu()) if active_values.numel() else 0.0
+            )
+        metrics["selection/return_tolerance_ratio"] = (
+            self.prefix_selection.return_tolerance
+        )
         scales = selected_q_components.new_tensor(self.utility.scales)
         selected_residual = (selected_q_components - target_components) / scales
-        for component_index, component_name in enumerate(COMPONENTS):
+        for component_index, component_name in enumerate(PREFIX_COMPONENTS):
             metrics[f"critic/q_mean/{component_name}"] = float(
                 selected_q_components[:, component_index].detach().mean().cpu()
             )
@@ -939,7 +910,7 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         return metrics
 
     def checkpoint_state(self, config: Dict[str, object]) -> Dict[str, object]:
-        """构造含四头 Q、冻结效用和主导类别命中表的 checkpoint。
+        """构造含双头 Q、熵奖励定义及选择规则的 checkpoint。
 
         Args:
             config (Dict[str, object]): 完整训练配置快照。
@@ -948,11 +919,16 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             Dict[str, object]: 可供训练恢复和独立评估使用的 checkpoint。
         """
 
+        resolved_config = dict(config)
+        resolved_config.update({
+            "prefix_selection": self.prefix_selection.mode,
+            "prefix_return_tolerance": self.prefix_selection.return_tolerance,
+        })
         return {
             "format": MULTI_PREFIX_CHECKPOINT_FORMAT,
             "actor_type": self.actor_type,
             "critic_backbone": self.critic_backbone,
-            "config": dict(config),
+            "config": resolved_config,
             "observation_spec": getattr(self, "observation_spec", None),
             "actor": self.actor.state_dict(),
             "actor_onestep": (
@@ -966,7 +942,10 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 "scales": tuple(self.utility.scales),
                 "weights": tuple(self.utility.weights),
             },
-            "dominant_hits": self.dominant_hits.detach().cpu(),
+            "components": PREFIX_COMPONENTS,
+            "diversity_reward_definition": DIVERSITY_REWARD_DEFINITION,
+            "prefix_selection": asdict(self.prefix_selection),
+            "component_gammas": self.component_gammas,
         }
 
     def load_checkpoint_state(
@@ -975,12 +954,12 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
         strict: bool = True,
         load_qv: bool = True,
     ) -> None:
-        """加载共享 BC checkpoint 或四头完整 checkpoint。
+        """加载共享 BC checkpoint 或双头完整 checkpoint。
 
         Args:
-            checkpoint (Dict[str, object]): BC 或四头 checkpoint。
+            checkpoint (Dict[str, object]): BC 或双头 checkpoint。
             strict (bool): 是否严格匹配参数名称和形状。
-            load_qv (bool): 是否加载 online/target 四头 Q。
+            load_qv (bool): 是否加载 online/target 双头 Q。
 
         Returns:
             None.
@@ -989,10 +968,10 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             ValueError: 当要求加载 Q/V 时 checkpoint 格式或多头资产不兼容。
         """
 
-        if checkpoint.get("format") != MULTI_PREFIX_CHECKPOINT_FORMAT:
+        if checkpoint.get("format") not in SUPPORTED_MULTI_PREFIX_CHECKPOINT_FORMATS:
             if load_qv:
                 raise ValueError(
-                    "Multi-prefix Q loading requires a multi-prefix checkpoint."
+                    "R/D entropy Q loading requires a v4 checkpoint; retrain old four-head Q."
                 )
             super().load_checkpoint_state(
                 checkpoint,
@@ -1000,6 +979,8 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
                 load_qv=False,
             )
             return
+        if load_qv:
+            restore_prefix_selection_config(checkpoint)
         base_checkpoint = dict(checkpoint)
         base_checkpoint["format"] = "mac_origin_precomputed_state_v2"
         base_checkpoint["critic_backbone"] = "mlp"
@@ -1009,19 +990,13 @@ class MultiPrefixTransformerAgent(ACSACTransformerAgent):
             load_qv=False,
         )
         if load_qv:
+            self.prefix_selection = restore_prefix_selection_config(checkpoint)
+            if tuple(checkpoint.get("component_gammas", ())) != self.component_gammas:
+                raise ValueError("Checkpoint component gammas disagree with entropy Q.")
             utility_state = checkpoint.get("utility")
-            dominant_hits = checkpoint.get("dominant_hits")
-            if not isinstance(utility_state, dict) or dominant_hits is None:
+            if not isinstance(utility_state, dict):
                 raise ValueError("Multi-prefix checkpoint is missing utility assets.")
-            restored_hits = torch.as_tensor(
-                dominant_hits,
-                dtype=torch.bool,
-                device=self.device,
-            )
-            if restored_hits.shape != self.dominant_hits.shape:
-                raise ValueError("Checkpoint dominant_hits shape is incompatible.")
-            self.utility = Utility(**utility_state)
-            self.dominant_hits.copy_(restored_hits)
+            self.utility = PrefixUtility(**utility_state)
             self.critic.load_state_dict(checkpoint["critic"], strict=strict)
             target_state = checkpoint.get("target_critic", checkpoint["critic"])
             self.target_critic.load_state_dict(target_state, strict=strict)

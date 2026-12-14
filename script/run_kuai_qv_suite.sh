@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 统一训练五个随机种子的三类 critic：MAC MLP Q/V、ACSAC
-# 因果 Transformer Q 和 R/T/D/C 四头前缀 Transformer Q。三者共享
+# 因果 Transformer Q 和 R/D 熵双头前缀 Transformer Q。三者共享
 # 当前 Actor/Dynamics 和 MAC 模型化训练流程。
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,14 +10,14 @@ cd "${REPO_ROOT}"
 
 # 命令行参数优先；未传命令行时允许用同名环境变量配置批量任务。
 #  KuaiEnv-v0 KuaiRand-v0
-ENV_NAME="${ENV_NAME:-KuaiEnv-v0}"
+ENV_NAME="${ENV_NAME:-KuaiRand-v0}"
 # ordinary：固定当前 Actor/Dynamics，使用 MAC 离线任意起点、MLP Q/V 与 chunk TD(lambda)。
 # acsac_transformer：同 ordinary 流程，但用因果前缀 Q 联合选择候选与 H，且无独立 V。
-# multi_prefix_transformer：R/T/D/C 四头前缀 Transformer Q，联合选择候选与 H，无独立 V。
-# qv 阶段默认训练三个分支；其他阶段沿用原来的单分支默认值。
-QV_TYPES="${QV_TYPES:-ordinary}"
+# multi_prefix_transformer：R/D 双头前缀 Q；D 为长期 DORL 熵，无长度/成本头。
+# qv 支持三个分支；默认值保留当前工作区的 multi_prefix_transformer 设置。
+QV_TYPES="${QV_TYPES:-multi_prefix_transformer}"
 SEEDS="${SEEDS:-2023 2024 2025 2026 2027}"
-GPU_IDS="${GPU_IDS:-0 1 3 4 5}"
+GPU_IDS="${GPU_IDS:-2 3 4 6 7}"
 CHUNK_SIZE="${CHUNK_SIZE:-5}"
 #pretrain：只预训练共享 BC Actor，并保存各 seed 的 BC checkpoint。
 #qv：使用已有 BC checkpoint 训练指定的 Q/V 分支。
@@ -66,9 +66,10 @@ LEAVE_THRESHOLD="${LEAVE_THRESHOLD:-0}"
 MAX_TURN="${MAX_TURN:-100}"
 MCD_SEGMENT_LENGTH="${MCD_SEGMENT_LENGTH:-30}"
 LEAVE_POLICY="${LEAVE_POLICY:-terminate}"
-ETA_T="${ETA_T:-0.5}"
 ETA_D="${ETA_D:-0.05}"
-ETA_C="${ETA_C:-0.05}"
+PREFIX_SELECTION="${PREFIX_SELECTION:-lexicographic}"
+# 回报容差为当前最佳回报 Q 绝对值的 1%，不再设置长度容差。
+PREFIX_RETURN_TOLERANCE="${PREFIX_RETURN_TOLERANCE:-0.01}"
 GAMMA="${GAMMA:-0.9}"
 
 usage() {
@@ -77,7 +78,7 @@ usage() {
 
 参数：
   --env NAME              KuaiEnv-v0 或 KuaiRand-v0
-  --qv-type TYPES         ordinary、acsac_transformer、multi_prefix_transformer、all；qv 默认 all，其他阶段默认 multi_prefix_transformer
+  --qv-type TYPES         ordinary、acsac_transformer、multi_prefix_transformer、all；默认 multi_prefix_transformer
   --seeds "S1 ... S5"     必须恰好提供五个随机种子
   --gpus "G0 ..."         外部 GPU 编号；五个种子按顺序循环分配
   --chunk-size K          actor chunk 长度
@@ -86,9 +87,9 @@ usage() {
   --max-turn N           会话最大展示步数，默认 100
   --mcd-segment-length N 分段 MCD 的连续窗口长度，默认 30
   --leave-policy MODE    ordinary 与 Transformer 均仅支持 terminate；保留该参数用于显式校验
-  --eta-t X              四头模型的展示长度权重；默认 0.5
-  --eta-d X              四头模型的 MCD 改善权重；默认 0.05
-  --eta-c X              四头模型的规划成本权重；默认 0.05
+  --eta-d X              双头 weighted 消融的熵权重；默认 0.05，不影响默认筛选
+  --prefix-selection MODE lexicographic（默认）或 weighted；双头按 R→D 筛选
+  --prefix-return-tolerance X 相对最佳回报绝对值的容差比例，默认 0.01
   --gamma X              MAC/ACSAC 每环境步折扣率；默认 0.9
   --stage STAGE           all、pretrain、qv 或 eval；默认 qv
   --variant NAME          shared、split、split_unique；qv 默认 split_unique
@@ -134,9 +135,9 @@ while (( $# > 0 )); do
     --max-turn) MAX_TURN="$2"; shift 2 ;;
     --mcd-segment-length) MCD_SEGMENT_LENGTH="$2"; shift 2 ;;
     --leave-policy) LEAVE_POLICY="$2"; shift 2 ;;
-    --eta-t) ETA_T="$2"; shift 2 ;;
     --eta-d) ETA_D="$2"; shift 2 ;;
-    --eta-c) ETA_C="$2"; shift 2 ;;
+    --prefix-selection) PREFIX_SELECTION="$2"; shift 2 ;;
+    --prefix-return-tolerance) PREFIX_RETURN_TOLERANCE="$2"; shift 2 ;;
     --gamma) GAMMA="$2"; shift 2 ;;
     --stage) STAGE="$2"; shift 2 ;;
     --output-root) OUTPUT_ROOT="$2"; shift 2 ;;
@@ -275,7 +276,7 @@ if [[ ! "${LEAVE_THRESHOLD}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
   printf -- '--leave-threshold 必须为非负数：%s\n' "${LEAVE_THRESHOLD}" >&2
   exit 2
 fi
-for eta_name in ETA_T ETA_D ETA_C; do
+for eta_name in ETA_D; do
   eta_value="${!eta_name}"
   if [[ -n "${eta_value}" && ! "${eta_value}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     printf '%s 必须为非负数：%s\n' "${eta_name}" "${eta_value}" >&2
@@ -284,6 +285,14 @@ for eta_name in ETA_T ETA_D ETA_C; do
 done
 if ! awk -v value="${GAMMA}" 'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value >= 0 && value <= 1) }'; then
   printf -- '--gamma 必须位于 [0,1]：%s\n' "${GAMMA}" >&2
+  exit 2
+fi
+case "${PREFIX_SELECTION}" in
+  weighted|lexicographic) ;;
+  *) printf -- '--prefix-selection 必须为 weighted 或 lexicographic。\n' >&2; exit 2 ;;
+esac
+if ! awk -v value="${PREFIX_RETURN_TOLERANCE}" 'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value >= 0 && value <= 1) }'; then
+  printf -- '--prefix-return-tolerance 必须位于 [0,1]。\n' >&2
   exit 2
 fi
 if ! awk -v value="${LAMBDA_CHUNK}" 'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value >= 0 && value <= 1) }'; then
@@ -339,6 +348,24 @@ bc_checkpoint() {
   printf '%s/%s/latest.pt' "$(shared_seed_dir "${seed}")" "${BC_SUBDIR}"
 }
 
+qv_model_tag() {
+  # 不同容差对应不同自举策略，模型、日志与运行名共用独立标签。
+  local model_tag="$1"
+  if [[ "${model_tag}" == "multi_prefix_transformer" ]]; then
+    if [[ "${PREFIX_SELECTION}" == "lexicographic" ]]; then
+      model_tag="${model_tag}_entropy_rd_filter_r${PREFIX_RETURN_TOLERANCE}"
+    else
+      model_tag="${model_tag}_entropy_rd_weighted_d${ETA_D}"
+    fi
+  fi
+  printf '%s' "${model_tag}"
+}
+
+qv_output_dir() {
+  # 新筛选策略不复用旧加权模型目录；共享 BC/Dynamics 的目录保持不变。
+  printf '%s/%s/seed-%s' "${OUTPUT_ROOT}" "$(qv_model_tag "$1")" "$2"
+}
+
 print_command() {
   local -a command=("$@")
   printf '[dry-run] '
@@ -385,10 +412,11 @@ run_qv() {
   local qv_type="$1"
   local seed="$2"
   local gpu="$3"
-  local checkpoint output_dir latest log_file status="complete"
+  local checkpoint output_dir latest log_file model_tag status="complete"
+  model_tag="$(qv_model_tag "${qv_type}")"
   checkpoint="$(bc_checkpoint "${seed}")"
-  output_dir="${OUTPUT_ROOT}/${qv_type}/seed-${seed}"
-  log_file="${LOG_ROOT}/${qv_type}-seed${seed}.log"
+  output_dir="$(qv_output_dir "${qv_type}" "${seed}")"
+  log_file="${LOG_ROOT}/${model_tag}-seed${seed}.log"
   if [[ "${DRY_RUN}" != "1" && ! -f "${checkpoint}" ]]; then
     printf '缺少共享 BC checkpoint：%s；请先运行 --stage pretrain 或 --stage all。\n' \
       "${checkpoint}" >&2
@@ -421,7 +449,9 @@ run_qv() {
     "BATCH_SIZE=${QV_BATCH_SIZE}" "NUM_SAMPLES_TRAIN=${RAVE_ROLLOUT_CANDIDATES}"
     "ROLLOUT_DEPTH=${ORDINARY_ROLLOUT_DEPTH}" "LAMBDA_CHUNK=${LAMBDA_CHUNK}"
     "ALL_PREFIX_AUX_WEIGHT=${ALL_PREFIX_AUX_WEIGHT}"
-    "ETA_T=${ETA_T}" "ETA_D=${ETA_D}" "ETA_C=${ETA_C}"
+    "ETA_D=${ETA_D}"
+    "PREFIX_SELECTION=${PREFIX_SELECTION}"
+    "PREFIX_RETURN_TOLERANCE=${PREFIX_RETURN_TOLERANCE}"
     "GAMMA=${GAMMA}" "BUFFER_SIZE=${BUFFER_SIZE}"
     "OUTPUT_ROOT=${OUTPUT_ROOT}" "BC_ACTOR_CKPT=${checkpoint}"
     "BC_SAVE_DIR=$(dirname "${checkpoint}")" "MAC_SAVE_DIR=${output_dir}"
@@ -429,7 +459,7 @@ run_qv() {
     "FREEZE_DYNAMICS_DURING_QV=1" "DYNAMICS_LOSS_WEIGHT=0" "EPOCH=${RAVE_EPOCHS}"
     "STEP_PER_EPOCH=${STEP_PER_EPOCH}" "EVAL_EVERY_N_EPOCHS=${RAVE_EVAL_EVERY_EPOCHS}"
     "EVAL_EPISODES=${EVAL_EPISODES}" "QV_SWANLAB_PROJECT=RAVE-H-QV-Suite"
-    "QV_RUN_NAME=qv-suite-${DATASET_TAG}-K${CHUNK_SIZE}-${qv_type}-dyn-${DYNAMICS_DATA_SOURCE}-seed${seed}"
+    "QV_RUN_NAME=qv-suite-${DATASET_TAG}-K${CHUNK_SIZE}-${model_tag}-dyn-${DYNAMICS_DATA_SOURCE}-seed${seed}"
     "SWANLAB_MODE=${SWANLAB_MODE}" bash script/run_dorl_mac_kuai_train.sh)
   printf '[run] qv_type=%s seed=%s gpu=%s output=%s\n' \
     "${qv_type}" "${seed}" "${gpu}" "${output_dir}"
@@ -448,13 +478,14 @@ run_rave_eval() {
   local qv_type="$1"
   local seed="$2"
   local gpu="$3"
-  local output_dir checkpoint eval_dir result log_file run_name status="complete"
-  output_dir="${OUTPUT_ROOT}/${qv_type}/seed-${seed}"
+  local output_dir checkpoint eval_dir result log_file run_name model_tag status="complete"
+  model_tag="$(qv_model_tag "${qv_type}")"
+  output_dir="$(qv_output_dir "${qv_type}" "${seed}")"
   checkpoint="${output_dir}/latest.pt"
   eval_dir="${output_dir}/eval_${EVAL_SPLIT}"
   result="${eval_dir}/summary_metrics.json"
-  log_file="${LOG_ROOT}/${qv_type}-eval-${EVAL_SPLIT}-seed${seed}.log"
-  run_name="qv-suite-${DATASET_TAG}-K${CHUNK_SIZE}-${qv_type}-dyn-${DYNAMICS_DATA_SOURCE}-eval-${EVAL_SPLIT}-seed${seed}"
+  log_file="${LOG_ROOT}/${model_tag}-eval-${EVAL_SPLIT}-seed${seed}.log"
+  run_name="qv-suite-${DATASET_TAG}-K${CHUNK_SIZE}-${model_tag}-dyn-${DYNAMICS_DATA_SOURCE}-eval-${EVAL_SPLIT}-seed${seed}"
   if [[ "${DRY_RUN}" != "1" && ! -f "${checkpoint}" ]]; then
     printf '[failed] RAVE-H-Eval 缺少 checkpoint：%s\n' "${checkpoint}" >&2
     return 1
@@ -480,7 +511,9 @@ run_rave_eval() {
     "MCD_SEGMENT_LENGTH=${MCD_SEGMENT_LENGTH}"
     "COMPLETION_WINDOW=${CHUNK_SIZE}" "TEST_NUM=${TEST_NUM}"
     "NUM_SAMPLES_TEST=${NUM_SAMPLES_TEST}" "BUFFER_SIZE=${BUFFER_SIZE}"
-    "ETA_T=${ETA_T}" "ETA_D=${ETA_D}" "ETA_C=${ETA_C}"
+    "ETA_D=${ETA_D}"
+    "PREFIX_SELECTION=${PREFIX_SELECTION}"
+    "PREFIX_RETURN_TOLERANCE=${PREFIX_RETURN_TOLERANCE}"
     "OUTPUT_ROOT=${OUTPUT_ROOT}" "RUN_DIR=${output_dir}" "MAC_SAVE_DIR=${output_dir}"
     "EVAL_SAVE_DIR=${eval_dir}" "TRAIN_STAGES=eval" "CRITIC_BACKBONE=${critic_backbone}"
     "EVAL_EPISODES=${EVAL_EPISODES}" "EVAL_RUN_NAME=${run_name}"
